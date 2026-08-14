@@ -51,10 +51,31 @@ AuctionHouseBot::~AuctionHouseBot()
     // Nothing
 }
 
-uint32 AuctionHouseBot::getElement(std::set<uint32> set, int index, uint32 botId, uint32 maxDup, AuctionHouseObject* auctionHouse)
+//
+// NORG FORK: this now indexes a WEIGHTED vector instead of a std::set.
+//
+// Each item id appears in the pool `weight` times (see AHBConfig::BuildWeightedBins),
+// so the caller's plain urand(0, size-1) becomes a weighted draw with no change
+// to the call sites beyond which container they name.
+//
+// Two upstream defects fixed while changing the signature:
+//   1. the pool was taken BY VALUE, deep-copying the entire item pool on every
+//      single listing -- at the 10,000-listing target that is a lot of copying
+//      for nothing. It is now a const reference.
+//   2. std::advance over a std::set is O(n); a vector index is O(1).
+//
+// The bounds check is new and load-bearing: the weighted vectors are rebuilt at
+// startup, and an empty pool with the old code would have advanced an iterator
+// off the end and dereferenced it.
+//
+uint32 AuctionHouseBot::getElement(std::vector<uint32> const& pool, int index, uint32 botId, uint32 maxDup, AuctionHouseObject* auctionHouse)
 {
-    std::set<uint32>::iterator it = set.begin();
-    std::advance(it, index);
+    if (pool.empty() || index < 0 || static_cast<size_t>(index) >= pool.size())
+    {
+        return 0;
+    }
+
+    uint32 itemId = pool[index];
 
     if (maxDup > 0)
     {
@@ -66,7 +87,7 @@ uint32 AuctionHouseBot::getElement(std::set<uint32> set, int index, uint32 botId
 
             if (Aentry->owner.GetCounter() == botId)
             {
-                if (*it == Aentry->item_template)
+                if (itemId == Aentry->item_template)
                 {
                     noStacks++;
                 }
@@ -79,7 +100,7 @@ uint32 AuctionHouseBot::getElement(std::set<uint32> set, int index, uint32 botId
         }
     }
 
-    return *it;
+    return itemId;
 }
 
 uint32 AuctionHouseBot::getStackCount(AHBConfig* config, uint32 max)
@@ -659,100 +680,100 @@ void AuctionHouseBot::Sell(Player* AHBplayer, AHBConfig* config)
 
             // Poor
 
-            if ((config->GreyItemsBin.size() > 0) && (currentGreyItems < maxGreyI))
+            if ((config->GreyItemsWeighted.size() > 0) && (currentGreyItems < maxGreyI))
             {
                 itemTypeSelectedToSell = AHB_GREY_I;
-                itemID = getElement(config->GreyItemsBin, urand(0, config->GreyItemsBin.size() - 1), _id, config->DuplicatesCount, auctionHouse);
+                itemID = getElement(config->GreyItemsWeighted, urand(0, config->GreyItemsWeighted.size() - 1), _id, config->DuplicatesCount, auctionHouse);
             }
 
-            if (itemID == 0 && (config->GreyTradeGoodsBin.size() > 0) && (currentGreyTG < maxGreyTG))
+            if (itemID == 0 && (config->GreyTradeGoodsWeighted.size() > 0) && (currentGreyTG < maxGreyTG))
             {
                 itemTypeSelectedToSell = AHB_GREY_TG;
-                itemID = getElement(config->GreyTradeGoodsBin, urand(0, config->GreyTradeGoodsBin.size() - 1), _id, config->DuplicatesCount, auctionHouse);
+                itemID = getElement(config->GreyTradeGoodsWeighted, urand(0, config->GreyTradeGoodsWeighted.size() - 1), _id, config->DuplicatesCount, auctionHouse);
             }
 
             // Normal
 
-            if (itemID == 0 && (config->WhiteItemsBin.size() > 0) && (currentWhiteItems < maxWhiteI))
+            if (itemID == 0 && (config->WhiteItemsWeighted.size() > 0) && (currentWhiteItems < maxWhiteI))
             {
                 itemTypeSelectedToSell = AHB_WHITE_I;
-                itemID = getElement(config->WhiteItemsBin, urand(0, config->WhiteItemsBin.size() - 1), _id, config->DuplicatesCount, auctionHouse);
+                itemID = getElement(config->WhiteItemsWeighted, urand(0, config->WhiteItemsWeighted.size() - 1), _id, config->DuplicatesCount, auctionHouse);
             }
 
-            if (itemID == 0 && (config->WhiteTradeGoodsBin.size() > 0) && (currentWhiteTG < maxWhiteTG))
+            if (itemID == 0 && (config->WhiteTradeGoodsWeighted.size() > 0) && (currentWhiteTG < maxWhiteTG))
             {
                 itemTypeSelectedToSell = AHB_WHITE_TG;
-                itemID = getElement(config->WhiteTradeGoodsBin, urand(0, config->WhiteTradeGoodsBin.size() - 1), _id, config->DuplicatesCount, auctionHouse);
+                itemID = getElement(config->WhiteTradeGoodsWeighted, urand(0, config->WhiteTradeGoodsWeighted.size() - 1), _id, config->DuplicatesCount, auctionHouse);
             }
 
             // Uncommon
 
-            if (itemID == 0 && (config->GreenItemsBin.size() > 0) && (currentGreenItems < maxGreenI))
+            if (itemID == 0 && (config->GreenItemsWeighted.size() > 0) && (currentGreenItems < maxGreenI))
             {
                 itemTypeSelectedToSell = AHB_GREEN_I;
-                itemID = getElement(config->GreenItemsBin, urand(0, config->GreenItemsBin.size() - 1), _id, config->DuplicatesCount, auctionHouse);
+                itemID = getElement(config->GreenItemsWeighted, urand(0, config->GreenItemsWeighted.size() - 1), _id, config->DuplicatesCount, auctionHouse);
             }
 
-            if (itemID == 0 && (config->GreenTradeGoodsBin.size() > 0) && (currentGreenTG < maxGreenTG))
+            if (itemID == 0 && (config->GreenTradeGoodsWeighted.size() > 0) && (currentGreenTG < maxGreenTG))
             {
                 itemTypeSelectedToSell = AHB_GREEN_TG;
-                itemID = getElement(config->GreenTradeGoodsBin, urand(0, config->GreenTradeGoodsBin.size() - 1), _id, config->DuplicatesCount, auctionHouse);
+                itemID = getElement(config->GreenTradeGoodsWeighted, urand(0, config->GreenTradeGoodsWeighted.size() - 1), _id, config->DuplicatesCount, auctionHouse);
             }
 
             // Rare
 
-            if (itemID == 0 && (config->BlueItemsBin.size() > 0) && (currentBlueItems < maxBlueI))
+            if (itemID == 0 && (config->BlueItemsWeighted.size() > 0) && (currentBlueItems < maxBlueI))
             {
                 itemTypeSelectedToSell = AHB_BLUE_I;
-                itemID = getElement(config->BlueItemsBin, urand(0, config->BlueItemsBin.size() - 1), _id, config->DuplicatesCount, auctionHouse);
+                itemID = getElement(config->BlueItemsWeighted, urand(0, config->BlueItemsWeighted.size() - 1), _id, config->DuplicatesCount, auctionHouse);
             }
 
-            if (itemID == 0 && (config->BlueTradeGoodsBin.size() > 0) && (currentBlueTG < maxBlueTG))
+            if (itemID == 0 && (config->BlueTradeGoodsWeighted.size() > 0) && (currentBlueTG < maxBlueTG))
             {
                 itemTypeSelectedToSell = AHB_BLUE_TG;
-                itemID = getElement(config->BlueTradeGoodsBin, urand(0, config->BlueTradeGoodsBin.size() - 1), _id, config->DuplicatesCount, auctionHouse);
+                itemID = getElement(config->BlueTradeGoodsWeighted, urand(0, config->BlueTradeGoodsWeighted.size() - 1), _id, config->DuplicatesCount, auctionHouse);
             }
 
             // Epic
 
-            if (itemID == 0 && (config->PurpleItemsBin.size() > 0) && (currentPurpleItems < maxPurpleI))
+            if (itemID == 0 && (config->PurpleItemsWeighted.size() > 0) && (currentPurpleItems < maxPurpleI))
             {
                 itemTypeSelectedToSell = AHB_PURPLE_I;
-                itemID = getElement(config->PurpleItemsBin, urand(0, config->PurpleItemsBin.size() - 1), _id, config->DuplicatesCount, auctionHouse);
+                itemID = getElement(config->PurpleItemsWeighted, urand(0, config->PurpleItemsWeighted.size() - 1), _id, config->DuplicatesCount, auctionHouse);
             }
 
-            if (itemID == 0 && (config->PurpleTradeGoodsBin.size() > 0) && (currentPurpleTG < maxPurpleTG))
+            if (itemID == 0 && (config->PurpleTradeGoodsWeighted.size() > 0) && (currentPurpleTG < maxPurpleTG))
             {
                 itemTypeSelectedToSell = AHB_PURPLE_TG;
-                itemID = getElement(config->PurpleTradeGoodsBin, urand(0, config->PurpleTradeGoodsBin.size() - 1), _id, config->DuplicatesCount, auctionHouse);
+                itemID = getElement(config->PurpleTradeGoodsWeighted, urand(0, config->PurpleTradeGoodsWeighted.size() - 1), _id, config->DuplicatesCount, auctionHouse);
             }
 
             // Legendary
 
-            if (itemID == 0 && (config->OrangeItemsBin.size() > 0) && (currentOrangeItems < maxOrangeI))
+            if (itemID == 0 && (config->OrangeItemsWeighted.size() > 0) && (currentOrangeItems < maxOrangeI))
             {
                 itemTypeSelectedToSell = AHB_ORANGE_I;
-                itemID = getElement(config->OrangeItemsBin, urand(0, config->OrangeItemsBin.size() - 1), _id, config->DuplicatesCount, auctionHouse);
+                itemID = getElement(config->OrangeItemsWeighted, urand(0, config->OrangeItemsWeighted.size() - 1), _id, config->DuplicatesCount, auctionHouse);
             }
 
-            if (itemID == 0 && (config->OrangeTradeGoodsBin.size() > 0) && (currentOrangeTG < maxOrangeTG))
+            if (itemID == 0 && (config->OrangeTradeGoodsWeighted.size() > 0) && (currentOrangeTG < maxOrangeTG))
             {
                 itemTypeSelectedToSell = AHB_ORANGE_TG;
-                itemID = getElement(config->OrangeTradeGoodsBin, urand(0, config->OrangeTradeGoodsBin.size() - 1), _id, config->DuplicatesCount, auctionHouse);
+                itemID = getElement(config->OrangeTradeGoodsWeighted, urand(0, config->OrangeTradeGoodsWeighted.size() - 1), _id, config->DuplicatesCount, auctionHouse);
             }
 
             // Artifact
 
-            if (itemID == 0 && (config->YellowItemsBin.size() > 0) && (currentYellowItems < maxYellowI))
+            if (itemID == 0 && (config->YellowItemsWeighted.size() > 0) && (currentYellowItems < maxYellowI))
             {
                 itemTypeSelectedToSell = AHB_YELLOW_I;
-                itemID = getElement(config->YellowItemsBin, urand(0, config->YellowItemsBin.size() - 1), _id, config->DuplicatesCount, auctionHouse);
+                itemID = getElement(config->YellowItemsWeighted, urand(0, config->YellowItemsWeighted.size() - 1), _id, config->DuplicatesCount, auctionHouse);
             }
 
-            if (itemID == 0 && (config->YellowTradeGoodsBin.size() > 0) && (currentYellowTG < maxYellowTG))
+            if (itemID == 0 && (config->YellowTradeGoodsWeighted.size() > 0) && (currentYellowTG < maxYellowTG))
             {
                 itemTypeSelectedToSell = AHB_YELLOW_TG;
-                itemID = getElement(config->YellowTradeGoodsBin, urand(0, config->YellowTradeGoodsBin.size() - 1), _id, config->DuplicatesCount, auctionHouse);
+                itemID = getElement(config->YellowTradeGoodsWeighted, urand(0, config->YellowTradeGoodsWeighted.size() - 1), _id, config->DuplicatesCount, auctionHouse);
             }
 
             if (itemID == 0)

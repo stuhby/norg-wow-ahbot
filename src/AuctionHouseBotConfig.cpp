@@ -2046,11 +2046,170 @@ uint64 AHBConfig::GetItemPrice(uint32 id)
     return 0;
 }
 
+//
+// NORG FORK: weighted stocking.
+//
+// See the comment on the *Weighted vectors in AuctionHouseBotConfig.h for why
+// this exists. Summary: upstream draws uniformly over distinct item TYPES, so
+// the ~7,500 green gear variants drown out the ~450 white trade goods and the
+// house never stocks staples like Wool Cloth.
+//
+
+// Upper bound on a single item's weight. Bounds worst-case memory for the
+// weighted vectors and stops one bad table row from making a single item
+// effectively the only thing ever listed.
+#define AHB_WEIGHT_MAX 1000
+
+//
+// Resolve every eligible item's weight from mod_auctionhousebot_weights.
+// Highest matching priority wins; ties break on the lowest rule_id. Items with
+// no matching rule fall back to weight 1 rather than 0, so an incomplete rules
+// table degrades to upstream's uniform behaviour instead of emptying the house.
+//
+void AHBConfig::LoadItemWeights()
+{
+    ItemWeights.clear();
+
+    QueryResult result = WorldDatabase.Query(
+        "SELECT priority, item_entry, item_class, item_subclass, "
+        "quality_min, quality_max, ilvl_min, ilvl_max, stackable_min, weight "
+        "FROM mod_auctionhousebot_weights ORDER BY priority DESC, rule_id ASC");
+
+    if (!result)
+    {
+        LOG_INFO("module", "AHBot: no weight rules found; stocking stays uniform (upstream behaviour)");
+        return;
+    }
+
+    struct Rule
+    {
+        uint32 priority; uint32 entry; int32 cls; int32 subcls;
+        uint32 qmin, qmax, imin, imax; int32 stackMin; uint32 weight;
+    };
+
+    std::vector<Rule> rules;
+
+    do
+    {
+        Field* f = result->Fetch();
+        Rule r;
+        r.priority = f[0].Get<uint32>();
+        r.entry    = f[1].Get<uint32>();
+        r.cls      = f[2].Get<int32>();
+        r.subcls   = f[3].Get<int32>();
+        r.qmin     = f[4].Get<uint8>();
+        r.qmax     = f[5].Get<uint8>();
+        r.imin     = f[6].Get<uint32>();
+        r.imax     = f[7].Get<uint32>();
+        r.stackMin = f[8].Get<int32>();
+        r.weight   = f[9].Get<uint32>();
+
+        // Clamp here, once, so nothing downstream has to trust the table.
+        if (r.weight < 1)              { r.weight = 1; }
+        if (r.weight > AHB_WEIGHT_MAX) { r.weight = AHB_WEIGHT_MAX; }
+
+        rules.push_back(r);
+    } while (result->NextRow());
+
+    ItemTemplateContainer const* its = sObjectMgr->GetItemTemplateStore();
+
+    for (ItemTemplateContainer::const_iterator itr = its->begin(); itr != its->end(); ++itr)
+    {
+        ItemTemplate const& proto = itr->second;
+
+        // rules are already ordered priority DESC, rule_id ASC: first match wins
+        for (Rule const& r : rules)
+        {
+            if (r.entry != 0 && r.entry != proto.ItemId)                 { continue; }
+            if (r.cls    != -1 && r.cls    != int32(proto.Class))        { continue; }
+            if (r.subcls != -1 && r.subcls != int32(proto.SubClass))     { continue; }
+            if (proto.Quality   < r.qmin || proto.Quality   > r.qmax)    { continue; }
+            if (proto.ItemLevel < r.imin || proto.ItemLevel > r.imax)    { continue; }
+            if (r.stackMin != -1 && int32(proto.Stackable) < r.stackMin) { continue; }
+
+            ItemWeights[proto.ItemId] = r.weight;
+            break;
+        }
+    }
+
+    LOG_INFO("module", "AHBot: loaded {} weight rules covering {} items", uint32(rules.size()), uint32(ItemWeights.size()));
+}
+
+uint32 AHBConfig::GetItemWeight(uint32 itemId)
+{
+    std::map<uint32, uint32>::const_iterator it = ItemWeights.find(itemId);
+
+    if (it == ItemWeights.end())
+    {
+        return 1;
+    }
+
+    return it->second;
+}
+
+//
+// Expand each bin into its weighted counterpart. Every id is pushed `weight`
+// times so that a uniform index into the vector is a weighted draw, leaving the
+// caller's selection logic untouched.
+//
+void AHBConfig::BuildWeightedBins()
+{
+    struct BinPair { std::set<uint32> const* src; std::vector<uint32>* dst; char const* label; };
+
+    BinPair bins[] =
+    {
+        { &GreyTradeGoodsBin,   &GreyTradeGoodsWeighted,   "grey TG"    },
+        { &WhiteTradeGoodsBin,  &WhiteTradeGoodsWeighted,  "white TG"   },
+        { &GreenTradeGoodsBin,  &GreenTradeGoodsWeighted,  "green TG"   },
+        { &BlueTradeGoodsBin,   &BlueTradeGoodsWeighted,   "blue TG"    },
+        { &PurpleTradeGoodsBin, &PurpleTradeGoodsWeighted, "purple TG"  },
+        { &OrangeTradeGoodsBin, &OrangeTradeGoodsWeighted, "orange TG"  },
+        { &YellowTradeGoodsBin, &YellowTradeGoodsWeighted, "yellow TG"  },
+        { &GreyItemsBin,        &GreyItemsWeighted,        "grey I"     },
+        { &WhiteItemsBin,       &WhiteItemsWeighted,       "white I"    },
+        { &GreenItemsBin,       &GreenItemsWeighted,       "green I"    },
+        { &BlueItemsBin,        &BlueItemsWeighted,        "blue I"     },
+        { &PurpleItemsBin,      &PurpleItemsWeighted,      "purple I"   },
+        { &OrangeItemsBin,      &OrangeItemsWeighted,      "orange I"   },
+        { &YellowItemsBin,      &YellowItemsWeighted,      "yellow I"   },
+    };
+
+    uint64 totalEntries = 0;
+
+    for (BinPair& b : bins)
+    {
+        b.dst->clear();
+
+        for (uint32 id : *b.src)
+        {
+            uint32 w = GetItemWeight(id);
+
+            for (uint32 i = 0; i < w; ++i)
+            {
+                b.dst->push_back(id);
+            }
+        }
+
+        totalEntries += b.dst->size();
+
+        if (DebugOutConfig)
+        {
+            LOG_INFO("module", "AHBot: bin {} -> {} types, {} weighted slots", b.label, uint32(b.src->size()), uint32(b.dst->size()));
+        }
+    }
+
+    LOG_INFO("module", "AHBot: weighted bins built, {} total slots ({:.1f} MB)", totalEntries, double(totalEntries * sizeof(uint32)) / 1048576.0);
+}
+
 void AHBConfig::Initialize(std::set<uint32> botsIds)
 {
     InitializeFromFile();
     InitializeFromSql(botsIds);
     InitializeBins();
+
+    // NORG FORK: must run after InitializeBins() -- it expands those bins.
+    LoadItemWeights();
+    BuildWeightedBins();
 }
 
 void AHBConfig::InitializeFromFile()

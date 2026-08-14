@@ -22,6 +22,7 @@
 
 #include <map>
 #include <set>
+#include <vector>
 #include <string>
 
 #include "ObjectMgr.h"
@@ -290,6 +291,56 @@ public:
     std::set<uint32> PurpleItemsBin;
     std::set<uint32> OrangeItemsBin;
     std::set<uint32> YellowItemsBin;
+
+    //
+    // NORG FORK: weighted selection pools.
+    //
+    // Upstream picks a listing with urand(0, bin.size() - 1) over the sets
+    // above, so every distinct item TYPE is equally likely. That is wrong for an
+    // auction house: there are ~7,500 green gear types but only ~450 white trade
+    // goods, so the house fills with suffix-variant greens and never stocks the
+    // staples. Measured on Norg before this change: 1,782 listings contained 26
+    // cloth and ZERO Linen/Wool/Silk/Mageweave.
+    //
+    // Each vector below mirrors the set of the same name, but every item id
+    // appears `weight` times (weights resolved from mod_auctionhousebot_weights).
+    // A uniform index into the vector is therefore a WEIGHTED pick -- which means
+    // the selection and duplicate-limiting logic needs no change at all, only the
+    // container it indexes.
+    //
+    // Deliberately a vector of repeats rather than a cumulative-weight binary
+    // search: it keeps the diff small so upstream merges stay clean, and picking
+    // is O(1) where the old std::advance over a std::set was O(n).
+    //
+    std::vector<uint32> GreyTradeGoodsWeighted;
+    std::vector<uint32> WhiteTradeGoodsWeighted;
+    std::vector<uint32> GreenTradeGoodsWeighted;
+    std::vector<uint32> BlueTradeGoodsWeighted;
+    std::vector<uint32> PurpleTradeGoodsWeighted;
+    std::vector<uint32> OrangeTradeGoodsWeighted;
+    std::vector<uint32> YellowTradeGoodsWeighted;
+
+    std::vector<uint32> GreyItemsWeighted;
+    std::vector<uint32> WhiteItemsWeighted;
+    std::vector<uint32> GreenItemsWeighted;
+    std::vector<uint32> BlueItemsWeighted;
+    std::vector<uint32> PurpleItemsWeighted;
+    std::vector<uint32> OrangeItemsWeighted;
+    std::vector<uint32> YellowItemsWeighted;
+
+    //
+    // itemId -> relative stocking weight, resolved once at startup from the rules
+    // table. Clamped to [1, AHB_WEIGHT_MAX]: a weight of 0 is NOT allowed to mean
+    // "never appear". Exclusions belong in the existing
+    // mod_auctionhousebot_disabled_items table, so the two mechanisms stay
+    // separate and retuning a weight can never silently delete an item from the
+    // economy.
+    //
+    std::map<uint32, uint32> ItemWeights;
+
+    uint32 GetItemWeight(uint32 itemId);
+    void   LoadItemWeights();
+    void   BuildWeightedBins();
 
     //
     // Constructors/destructors
