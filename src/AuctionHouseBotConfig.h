@@ -213,8 +213,16 @@ public:
     uint32 ElapsingTimeClass;
 
     bool   DivisibleStacks;
-    // NORG FORK: list full stacks instead of urand(1, max). See getStackCount().
-    bool   FullStacksOnly;
+    // NORG FORK: per-quality CHANCE (percent) that a listing is a full stack.
+    // Falls with rarity: cheap mats are usually full, rare goods usually are not.
+    uint32 FullStackChanceGrey;
+    uint32 FullStackChanceWhite;
+    uint32 FullStackChanceGreen;
+    uint32 FullStackChanceBlue;
+    uint32 FullStackChancePurple;
+    uint32 FullStackChanceOrange;
+    uint32 FullStackChanceYellow;
+    uint32 GetFullStackChance(uint32 quality);
     bool   DisablePermEnchant;
     bool   DisableConjured;
     bool   DisableGems;

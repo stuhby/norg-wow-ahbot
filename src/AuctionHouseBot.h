@@ -60,7 +60,7 @@ private:
     inline uint32 minValue(uint32 a, uint32 b) { return a <= b ? a : b; };
 
     uint32 getNofAuctions(AHBConfig* config, AuctionHouseObject* auctionHouse, ObjectGuid guid);
-    uint32 getStackCount(AHBConfig* config, uint32 max);
+    uint32 getStackCount(AHBConfig* config, uint32 max, uint32 quality);
     uint32 getElapsedTime(uint32 timeClass);
     uint32 getElement(std::vector<uint32> const& pool, int index, uint32 botId, uint32 maxDup, AuctionHouseObject* auctionHouse);
 

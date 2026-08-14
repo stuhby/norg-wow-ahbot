@@ -103,7 +103,7 @@ uint32 AuctionHouseBot::getElement(std::vector<uint32> const& pool, int index, u
     return itemId;
 }
 
-uint32 AuctionHouseBot::getStackCount(AHBConfig* config, uint32 max)
+uint32 AuctionHouseBot::getStackCount(AHBConfig* config, uint32 max, uint32 quality)
 {
     if (max == 1)
     {
@@ -111,24 +111,30 @@ uint32 AuctionHouseBot::getStackCount(AHBConfig* config, uint32 max)
     }
 
     //
-    // NORG FORK: always list full stacks.
+    // NORG FORK: a full stack is LIKELY, not guaranteed, and gets less likely as
+    // rarity rises.
     //
-    // Upstream's default path is literally `urand(1, max)`, so a cloth listing
-    // is a uniform-random 1 to 20. In practice that means the house fills with
-    // odd part-stacks that a buyer has to combine by hand, which is a chore and
-    // is not what a real auction house looks like -- players list what they
-    // farmed, and that is overwhelmingly full stacks.
+    // Upstream picks urand(1, max), so a cloth listing is a uniform random 1..20
+    // and the house fills with odd part-stacks a buyer has to combine by hand.
+    // But forcing EVERY listing to a full stack is just as wrong in the other
+    // direction: a real auction house is mostly full stacks of cheap mats and
+    // only rarely a full stack of something expensive, because nobody farms
+    // twenty of a rare reagent before listing it.
     //
-    // Note the CALLER still clamps this against the per-quality maxstack column
-    // (AuctionHouseBot.cpp ~931), so "full" means the smaller of the item's own
-    // stack limit and the configured cap -- setting this does not override the
-    // green=3 / blue=2 / purple=1 limits, it just stops the randomisation below
-    // them.
+    // So roll a per-quality chance. When the roll fails we fall through to the
+    // DIVISIBLE path below rather than pure random, because players list 5, 10
+    // or 15 cloth -- never 13.
     //
-    if (config->FullStacksOnly)
+    uint32 chance = config->GetFullStackChance(quality);
+    if (chance > 0 && urand(1, 100) <= chance)
     {
         return max;
     }
+
+    // Roll failed: fall through to upstream's behaviour below -- a partial
+    // stack is simply whatever the seller happened to have, so plain random
+    // models it fine. (DivisibleStacks still applies if it is switched on.)
+
 
     //
     // Organize the stacks in a pseudo random way
@@ -948,11 +954,11 @@ void AuctionHouseBot::Sell(Player* AHBplayer, AHBConfig* config)
 
         if (config->GetMaxStack(prototype->Quality) > 1 && item->GetMaxStackCount() > 1)
         {
-            stackCount = minValue(getStackCount(config, item->GetMaxStackCount()), config->GetMaxStack(prototype->Quality));
+            stackCount = minValue(getStackCount(config, item->GetMaxStackCount(), prototype->Quality), config->GetMaxStack(prototype->Quality));
         }
         else if (config->GetMaxStack(prototype->Quality) == 0 && item->GetMaxStackCount() > 1)
         {
-            stackCount = getStackCount(config, item->GetMaxStackCount());
+            stackCount = getStackCount(config, item->GetMaxStackCount(), prototype->Quality);
         }
         else
         {

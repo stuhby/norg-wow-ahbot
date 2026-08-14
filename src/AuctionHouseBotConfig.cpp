@@ -220,7 +220,13 @@ AHBConfig::AHBConfig(uint32 ahid, AHBConfig* conf)
     DuplicatesCount                = conf->DuplicatesCount;
     ElapsingTimeClass              = conf->ElapsingTimeClass;
     DivisibleStacks                = conf->DivisibleStacks;
-    FullStacksOnly                 = conf->FullStacksOnly;
+    FullStackChanceGrey            = conf->FullStackChanceGrey;
+    FullStackChanceWhite           = conf->FullStackChanceWhite;
+    FullStackChanceGreen           = conf->FullStackChanceGreen;
+    FullStackChanceBlue            = conf->FullStackChanceBlue;
+    FullStackChancePurple          = conf->FullStackChancePurple;
+    FullStackChanceOrange          = conf->FullStackChanceOrange;
+    FullStackChanceYellow          = conf->FullStackChanceYellow;
     DisablePermEnchant             = conf->DisablePermEnchant;
     DisableConjured                = conf->DisableConjured;
     DisableGems                    = conf->DisableGems;
@@ -531,7 +537,15 @@ void AHBConfig::Reset()
     DuplicatesCount                = 0;
     ElapsingTimeClass              = 1;
     DivisibleStacks                = false;
-    FullStacksOnly                 = false;
+    // Rarity-scaled defaults. Cheap mats are nearly always sold in full stacks;
+    // nobody farms twenty of an epic reagent before listing it.
+    FullStackChanceGrey            = 70;
+    FullStackChanceWhite           = 85;
+    FullStackChanceGreen           = 50;
+    FullStackChanceBlue            = 25;
+    FullStackChancePurple          = 10;
+    FullStackChanceOrange          = 5;
+    FullStackChanceYellow          = 5;
 
     DisablePermEnchant             = false;
     DisableConjured                = false;
@@ -1515,6 +1529,24 @@ void AHBConfig::SetBuyerPrice(uint32 color, uint32 value)
     }
 }
 
+// NORG FORK: percent chance that a listing of this quality is a full stack.
+// Clamped so a bad config value cannot produce nonsense.
+uint32 AHBConfig::GetFullStackChance(uint32 quality)
+{
+    uint32 v;
+    switch (quality)
+    {
+    case AHB_GREY:   v = FullStackChanceGrey;   break;
+    case AHB_WHITE:  v = FullStackChanceWhite;  break;
+    case AHB_GREEN:  v = FullStackChanceGreen;  break;
+    case AHB_BLUE:   v = FullStackChanceBlue;   break;
+    case AHB_PURPLE: v = FullStackChancePurple; break;
+    case AHB_ORANGE: v = FullStackChanceOrange; break;
+    case AHB_YELLOW: v = FullStackChanceYellow; break;
+    default:         v = 50;                    break;
+    }
+    return v > 100 ? 100 : v;
+}
 uint32 AHBConfig::GetBuyerPrice(uint32 color)
 {
     switch (color)
@@ -2237,7 +2269,13 @@ void AHBConfig::InitializeFromFile()
     MarketResetThreshold           = sConfigMgr->GetOption<uint32>("AuctionHouseBot.MarketResetThreshold"   , 25);
     DuplicatesCount                = sConfigMgr->GetOption<uint32>("AuctionHouseBot.DuplicatesCount"        , 0);
     DivisibleStacks                = sConfigMgr->GetOption<bool>  ("AuctionHouseBot.DivisibleStacks"        , false);
-    FullStacksOnly                 = sConfigMgr->GetOption<bool>  ("AuctionHouseBot.FullStacksOnly"         , false);
+    FullStackChanceGrey            = sConfigMgr->GetOption<uint32>("AuctionHouseBot.FullStackChanceGrey"   , 70);
+    FullStackChanceWhite           = sConfigMgr->GetOption<uint32>("AuctionHouseBot.FullStackChanceWhite"  , 85);
+    FullStackChanceGreen           = sConfigMgr->GetOption<uint32>("AuctionHouseBot.FullStackChanceGreen"  , 50);
+    FullStackChanceBlue            = sConfigMgr->GetOption<uint32>("AuctionHouseBot.FullStackChanceBlue"   , 25);
+    FullStackChancePurple          = sConfigMgr->GetOption<uint32>("AuctionHouseBot.FullStackChancePurple" , 10);
+    FullStackChanceOrange          = sConfigMgr->GetOption<uint32>("AuctionHouseBot.FullStackChanceOrange" , 5);
+    FullStackChanceYellow          = sConfigMgr->GetOption<uint32>("AuctionHouseBot.FullStackChanceYellow" , 5);
     ElapsingTimeClass              = sConfigMgr->GetOption<uint32>("AuctionHouseBot.ElapsingTimeClass"      , 1);
     ConsiderOnlyBotAuctions        = sConfigMgr->GetOption<bool>  ("AuctionHouseBot.ConsiderOnlyBotAuctions", false);
     ItemsPerCycle                  = sConfigMgr->GetOption<uint32>("AuctionHouseBot.ItemsPerCycle"          , 200);
