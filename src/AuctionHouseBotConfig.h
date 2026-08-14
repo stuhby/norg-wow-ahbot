@@ -213,6 +213,8 @@ public:
     uint32 ElapsingTimeClass;
 
     bool   DivisibleStacks;
+    // NORG FORK: list full stacks instead of urand(1, max). See getStackCount().
+    bool   FullStacksOnly;
     bool   DisablePermEnchant;
     bool   DisableConjured;
     bool   DisableGems;

@@ -110,9 +110,29 @@ uint32 AuctionHouseBot::getStackCount(AHBConfig* config, uint32 max)
         return 1;
     }
 
-    // 
+    //
+    // NORG FORK: always list full stacks.
+    //
+    // Upstream's default path is literally `urand(1, max)`, so a cloth listing
+    // is a uniform-random 1 to 20. In practice that means the house fills with
+    // odd part-stacks that a buyer has to combine by hand, which is a chore and
+    // is not what a real auction house looks like -- players list what they
+    // farmed, and that is overwhelmingly full stacks.
+    //
+    // Note the CALLER still clamps this against the per-quality maxstack column
+    // (AuctionHouseBot.cpp ~931), so "full" means the smaller of the item's own
+    // stack limit and the configured cap -- setting this does not override the
+    // green=3 / blue=2 / purple=1 limits, it just stops the randomisation below
+    // them.
+    //
+    if (config->FullStacksOnly)
+    {
+        return max;
+    }
+
+    //
     // Organize the stacks in a pseudo random way
-    // 
+    //
 
     if (config->DivisibleStacks)
     {
@@ -334,6 +354,44 @@ void AuctionHouseBot::Buy(Player* AHBplayer, AHBConfig* config, WorldSession* se
 
         uint32 basePrice = static_cast<uint32>(config->UseBuyPriceForBuyer ? prototype->BuyPrice : prototype->SellPrice);
         uint32 maximumBid = static_cast<uint32>(basePrice * pItem->GetCount() * config->GetBuyerPrice(prototype->Quality));
+
+        //
+        // NORG FORK: never pay more than a player could pay a VENDOR for the
+        // same goods.
+        //
+        // Without this the buyer is an infinite money printer. BuyPrice is very
+        // nearly always 4x SellPrice (measured across ~2,000 vendor items on
+        // Norg: 1,052 sit at exactly 4.0, the rest higher), and the bid is
+        // SellPrice * multiplier -- so ANY buyer multiplier above 4 makes
+        // "buy from vendor, list, let the bot buy it" profitable, repeatably,
+        // against unlimited vendor stock. Measured worst case before this fix:
+        // Reins of the Grand Ice Mammoth cost 10,000g from a vendor and the bot
+        // would bid 37,500g. 900+ vendor items were profitable this way.
+        //
+        // The blunt alternative is clamping every multiplier to <= 4, but that
+        // throws away the entire rarity gradient -- an epic drop no vendor sells
+        // can never be arbitraged at any multiplier, so there is no reason to
+        // punish it. Capping at vendor cost is what an actual buyer does: nobody
+        // pays above retail for something sitting on a shelf.
+        //
+        // Note this binds ONLY where the exploit exists. For an item whose
+        // multiplier * SellPrice already falls below BuyPrice the cap is inert,
+        // which is every non-vendor item and most low-quality vendor stock.
+        //
+        if (prototype->BuyPrice > 0 && config->NpcItems.find(prototype->ItemId) != config->NpcItems.end())
+        {
+            uint32 vendorCost = static_cast<uint32>(prototype->BuyPrice) * pItem->GetCount();
+
+            if (maximumBid > vendorCost)
+            {
+                if (config->TraceBuyer)
+                {
+                    LOG_INFO("module", "AHBot [{}]: vendor cap on item {}: bid {} -> {}", _id, prototype->ItemId, maximumBid, vendorCost);
+                }
+
+                maximumBid = vendorCost;
+            }
+        }
 
         if (config->TraceBuyer)
         {

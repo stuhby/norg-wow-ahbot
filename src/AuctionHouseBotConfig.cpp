@@ -220,6 +220,7 @@ AHBConfig::AHBConfig(uint32 ahid, AHBConfig* conf)
     DuplicatesCount                = conf->DuplicatesCount;
     ElapsingTimeClass              = conf->ElapsingTimeClass;
     DivisibleStacks                = conf->DivisibleStacks;
+    FullStacksOnly                 = conf->FullStacksOnly;
     DisablePermEnchant             = conf->DisablePermEnchant;
     DisableConjured                = conf->DisableConjured;
     DisableGems                    = conf->DisableGems;
@@ -530,6 +531,7 @@ void AHBConfig::Reset()
     DuplicatesCount                = 0;
     ElapsingTimeClass              = 1;
     DivisibleStacks                = false;
+    FullStacksOnly                 = false;
 
     DisablePermEnchant             = false;
     DisableConjured                = false;
@@ -2235,6 +2237,7 @@ void AHBConfig::InitializeFromFile()
     MarketResetThreshold           = sConfigMgr->GetOption<uint32>("AuctionHouseBot.MarketResetThreshold"   , 25);
     DuplicatesCount                = sConfigMgr->GetOption<uint32>("AuctionHouseBot.DuplicatesCount"        , 0);
     DivisibleStacks                = sConfigMgr->GetOption<bool>  ("AuctionHouseBot.DivisibleStacks"        , false);
+    FullStacksOnly                 = sConfigMgr->GetOption<bool>  ("AuctionHouseBot.FullStacksOnly"         , false);
     ElapsingTimeClass              = sConfigMgr->GetOption<uint32>("AuctionHouseBot.ElapsingTimeClass"      , 1);
     ConsiderOnlyBotAuctions        = sConfigMgr->GetOption<bool>  ("AuctionHouseBot.ConsiderOnlyBotAuctions", false);
     ItemsPerCycle                  = sConfigMgr->GetOption<uint32>("AuctionHouseBot.ItemsPerCycle"          , 200);
