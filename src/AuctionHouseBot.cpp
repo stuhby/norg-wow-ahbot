@@ -68,6 +68,265 @@ AuctionHouseBot::~AuctionHouseBot()
 // startup, and an empty pool with the old code would have advanced an iterator
 // off the end and dereferenced it.
 //
+//
+// NORG FORK: is this an item the bot itself puts up for sale?
+//
+// Used only by the bot-ask cap in the buyer. The seller draws from a per-quality pool
+// split into ITEMS and TRADE GOODS, so both have to be consulted -- checking one bin
+// silently leaves half the catalogue uncapped, and which half depends on the item
+// class, so it would look like the fix worked for some items and not others.
+//
+// Membership is tested against the BIN SETS, not the *Weighted vectors the seller
+// draws from: the weighted vectors repeat entries to bias selection, so they answer
+// "how often" rather than "whether", and a set lookup is O(log n) instead of a scan.
+//
+//
+// NORG FORK: how much more a FARMED MATERIAL is worth than a vendor-trash item of the
+// same colour.
+//
+// The bot prices everything off `item_template.SellPrice`, which is derived from item
+// level and quality and knows nothing about demand. That makes a stack of Runecloth and
+// a useless white belt worth the same, which is wrong in the one direction players
+// notice: cloth, ore, herbs and leather are what people actually farm, and every one of
+// them is Quality 1 (white). The per-quality config cannot separate them -- there are
+// `percent*tradegoods` columns for how much STOCK is trade goods, but no price columns.
+// The item CLASS can: class 7 is Trade Goods.
+//
+// (!) IT SCALES THE ASK AND THE BID BY THE SAME FACTOR, AND THAT IS WHAT MAKES IT SAFE.
+// The spread -- and therefore the no-arbitrage invariant `bid < min ask` -- is a RATIO,
+// so multiplying both sides leaves it untouched. Scaling only the bid would reintroduce
+// exactly the defect this fork exists to close: the buyer paying more than the item can
+// be bought from the bot for.
+//
+// (!) THE bot-ask CAP BELOW MUST APPLY THE SAME FACTOR. It recomputes the minimum ask
+// from GetMinPrice() rather than reading what the seller charged, so if the seller
+// doubles a price and the cap does not, the cap clamps every trade good back down and
+// the premium silently does nothing.
+//
+// 100 = no premium, which is the default and reproduces the previous behaviour exactly.
+static uint32 TradeGoodsPremium(AHBConfig* config, ItemTemplate const* prototype)
+{
+    if (!prototype || prototype->Class != ITEM_CLASS_TRADE_GOODS)
+    {
+        return 100;
+    }
+    uint32 const pct = sConfigMgr->GetOption<uint32>("AuctionHouseBot.TradeGoodsPremium", 100);
+    return pct < 100 ? 100 : pct;
+}
+
+//
+// ===========================================================================
+// NORG FORK: item VALUE -- scarcity and desirability.
+//
+// The bot prices everything from item_template.SellPrice, which Blizzard derives
+// from item level and quality. That carries no information about how hard an item
+// is to GET, and none at all about whether anyone WANTS it. Measured on this world:
+// tradeable epics dropping at >=5% vendor for 3.4g, ones dropping at <0.1% vendor
+// for 4.1g. A one-in-two-thousand world drop and a common one price identically.
+//
+// Two layers fix that, and they are deliberately different in character:
+//
+//   RARITY   automatic, universal, MILD (x1 - x4.5). Derived from the loot tables
+//            at startup, applies to every item at every quality. A genuinely rare
+//            piece fetches a premium everywhere, not just in a curated list.
+//
+//   REPUTATION  curated, narrow, STRONG (x2.5 / x4). A hand-tagged list, because
+//            desirability is the one thing no column in this database records.
+//            Set completion is the clearest example: the tier-1 BoE belts and
+//            bracers below are Molten Core TRASH drops -- not rare at all -- and
+//            valuable purely because they finish a set.
+//
+// (!) BOTH SCALE THE ASK AND THE BID TOGETHER, which is what makes them safe. The
+// spread -- and therefore the no-arbitrage invariant bid < min ask -- is a RATIO,
+// so multiplying the shared BASE leaves it exactly where it was. Never apply one of
+// these to only one side; that is how the white-tier money printer happened.
+//
+// (!) ITEM LEVEL IS ALREADY IN HERE and must not be added again. SellPrice is
+// derived from ilvl, so an ilvl-264 epic starts ~4x above an ilvl-50 one before any
+// multiplier (measured: epics avg 2.53g under ilvl 60, 9.33g at ilvl 200+). An
+// earlier draft multiplied by ilvl explicitly and produced 976g for a Northrend
+// rare nobody has heard of, outranking a Krol Blade.
+// ===========================================================================
+//
+
+static std::unordered_map<uint32, float>  g_norgRarity;
+static std::unordered_map<uint32, float>  g_norgRep;
+static std::unordered_map<uint32, uint32> g_norgFlatBase;   // copper, bypasses both
+static bool g_norgValueBuilt = false;
+
+static void BuildNorgValueTables()
+{
+    g_norgValueBuilt = true;
+
+    if (sConfigMgr->GetOption<uint32>("AuctionHouseBot.RarityPremium", 0) == 0)
+    {
+        return;                     // feature off: leave every table empty
+    }
+
+    //
+    // (!) EVERY LOOT SOURCE, NOT JUST creature_loot_template. Light Leather shows
+    // 0.215% there because leather comes from SKINNING (93%), and Copper Ore has no
+    // creature row at all because it comes from mining nodes (100%). Consulting only
+    // creature loot would have priced both as ultra-rare and inflated the two most
+    // common materials on the server by orders of magnitude.
+    //
+    QueryResult r = WorldDatabase.Query(
+        "SELECT Item, MAX(c) FROM ("
+        "  SELECT Item, MAX(Chance) c FROM creature_loot_template   GROUP BY Item UNION ALL"
+        "  SELECT Item, MAX(Chance)   FROM reference_loot_template  GROUP BY Item UNION ALL"
+        "  SELECT Item, MAX(Chance)   FROM skinning_loot_template   GROUP BY Item UNION ALL"
+        "  SELECT Item, MAX(Chance)   FROM gameobject_loot_template GROUP BY Item UNION ALL"
+        "  SELECT Item, MAX(Chance)   FROM fishing_loot_template    GROUP BY Item UNION ALL"
+        "  SELECT Item, MAX(Chance)   FROM item_loot_template       GROUP BY Item UNION ALL"
+        "  SELECT Item, MAX(Chance)   FROM prospecting_loot_template GROUP BY Item UNION ALL"
+        "  SELECT Item, MAX(Chance)   FROM milling_loot_template    GROUP BY Item UNION ALL"
+        "  SELECT Item, MAX(Chance)   FROM disenchant_loot_template GROUP BY Item"
+        ") u GROUP BY Item");
+
+    uint32 banded = 0;
+    if (r)
+    {
+        do
+        {
+            Field* f = r->Fetch();
+            uint32 const item = f[0].Get<uint32>();
+            float  const pct  = f[1].Get<float>();
+
+            //
+            // (!) A CHANCE OF ZERO MEANS "REFERENCED FROM ANOTHER TABLE", NOT "NEVER
+            // DROPS". Treating it as ultra-rare would hand a 4.5x premium to a large
+            // slice of the catalogue for no reason. Unknown means no adjustment.
+            //
+            if (pct <= 0.0f)
+            {
+                continue;
+            }
+
+            float mult;
+            if      (pct >= 1.0f)  { continue;      }   // common: no premium at all
+            else if (pct >= 0.3f)  { mult = 1.5f;   }
+            else if (pct >= 0.1f)  { mult = 2.5f;   }
+            else if (pct >= 0.03f) { mult = 3.5f;   }
+            else                   { mult = 4.5f;   }
+
+            g_norgRarity[item] = mult;
+            ++banded;
+        } while (r->NextRow());
+    }
+
+    //
+    // Reputation. Item ids rather than names so a locale or a rename cannot silently
+    // empty this list; the names are here for the reader.
+    //
+    // (!) THE TIER-1 BoE BELTS AND BRACERS (16799-16864) ARE THE POINT OF THIS LIST.
+    // They are Molten Core trash drops -- common, low rarity, no scarcity premium --
+    // and they are among the most sought-after tradeable items in the game because
+    // they complete a tier set. No column in this database expresses that. Any purely
+    // data-driven scheme prices them as ordinary junk.
+    //
+    static uint32 const iconic[] = {
+        2244,  /* Krol Blade                  */ 3475,  /* Cloak of Flames             */
+        942,   /* Freezing Band               */ 833,   /* Lifestone                   */
+        14557, /* The Lion Horn of Stormwind  */ 1728,  /* Teebu's Blazing Longsword   */
+    };
+    static uint32 const wellKnown[] = {
+        811,   /* Axe of the Deep Woods       */ 810,   /* Hammer of the Northern Wind */
+        2163,  /* Shadowblade                 */ 812,   /* Glowing Brightwood Staff    */
+        2099,  /* Dwarven Hand Cannon         */ 14552, /* Stockade Pauldrons          */
+        3075,  /* Eye of Flame                */ 2825,  /* Bow of Searing Arrows       */
+        9425,  /* Pendulum of Doom            */ 2243,  /* Hand of Edward the Odd      */
+        12640, /* Lionheart Helm              */
+        /* --- tier 1 BoE set pieces --- */
+        16799, 16802, 16804, 16806, 16817, 16819, 16825, 16827,
+        16828, 16830, 16838, 16840, 16850, 16851, 16857, 16858, 16861, 16864,
+        /* --- TBC BoE --- */
+        24122, 24123, 30044, 32540, 32541,
+        /* --- WotLK BoE --- */
+        39194, 39235, 39283, 39310, 50069,
+    };
+
+    for (uint32 id : iconic)    { g_norgRep[id] = 4.0f;  }
+    for (uint32 id : wellKnown) { g_norgRep[id] = 2.5f;  }
+
+    //
+    // (!) A FLAT BASE, NOT A MULTIPLIER, AND IT BYPASSES BOTH LAYERS ABOVE.
+    // The Hyacinth Macaw is the rarest tradeable drop in the game (0.02%) and vendors
+    // for 10 SILVER, because it is an ilvl-20 vanity pet. No multiple of ten silver
+    // reaches a fair price -- 4.5 x 4 still lands at 36g. Multipliers cannot fix a
+    // base that is wrong by three orders of magnitude, so this one item gets a price.
+    // 40g base x the quality-4 buyer multiplier (20) = 800g paid, ~1450g to buy.
+    //
+    g_norgFlatBase[8494] = 400000;   /* Parrot Cage (Hyacinth Macaw) */
+
+    LOG_INFO("module", "AHBot NORG: value tables built -- {} items banded by rarity, {} tagged by reputation, {} flat-priced",
+             banded, uint32(g_norgRep.size()), uint32(g_norgFlatBase.size()));
+}
+
+//
+// The base price every other calculation starts from. Replaces a bare
+// prototype->SellPrice at the seller, the buyer, and the bot-ask cap -- all three,
+// or the caps clamp against a base the seller never used.
+//
+static uint32 NorgEffectiveBase(AHBConfig* config, ItemTemplate const* prototype)
+{
+    if (!prototype)
+    {
+        return 0;
+    }
+
+    if (!g_norgValueBuilt)
+    {
+        BuildNorgValueTables();
+    }
+
+    auto flat = g_norgFlatBase.find(prototype->ItemId);
+    if (flat != g_norgFlatBase.end())
+    {
+        return flat->second;
+    }
+
+    float mult = 1.0f;
+
+    //
+    // (!) A VENDOR-SOLD ITEM IS NEVER RARE, WHATEVER THE LOOT TABLE SAYS. Caught in
+    // validation: Weak Flux is stocked by 220 VENDORS and also drops at 0.02%, so the
+    // band handed it the full x4.5 ultra-rare premium and it listed at 43x vendor --
+    // a few-copper crafting reagent priced like a chase item. Crystal Vial (114
+    // vendors) had the same problem. Scarcity means hard to OBTAIN, and nothing on
+    // sale at every trade goods vendor is hard to obtain. Same NpcItems gate the
+    // vendor cap uses.
+    //
+    bool const vendorSold = config && config->NpcItems.find(prototype->ItemId) != config->NpcItems.end();
+
+    auto rar = g_norgRarity.find(prototype->ItemId);
+    if (!vendorSold && rar != g_norgRarity.end()) { mult *= rar->second; }
+
+    auto rep = g_norgRep.find(prototype->ItemId);
+    if (rep != g_norgRep.end())    { mult *= rep->second; }
+
+    return static_cast<uint32>(prototype->SellPrice * mult);
+}
+
+static bool BotSellsItem(AHBConfig* config, ItemTemplate const* prototype)
+{
+    if (!config || !prototype)
+    {
+        return false;
+    }
+
+    switch (prototype->Quality)
+    {
+        case 0: return config->GreyItemsBin.count(prototype->ItemId)   || config->GreyTradeGoodsBin.count(prototype->ItemId);
+        case 1: return config->WhiteItemsBin.count(prototype->ItemId)  || config->WhiteTradeGoodsBin.count(prototype->ItemId);
+        case 2: return config->GreenItemsBin.count(prototype->ItemId)  || config->GreenTradeGoodsBin.count(prototype->ItemId);
+        case 3: return config->BlueItemsBin.count(prototype->ItemId)   || config->BlueTradeGoodsBin.count(prototype->ItemId);
+        case 4: return config->PurpleItemsBin.count(prototype->ItemId) || config->PurpleTradeGoodsBin.count(prototype->ItemId);
+        case 5: return config->OrangeItemsBin.count(prototype->ItemId) || config->OrangeTradeGoodsBin.count(prototype->ItemId);
+        case 6: return config->YellowItemsBin.count(prototype->ItemId) || config->YellowTradeGoodsBin.count(prototype->ItemId);
+        default: return false;
+    }
+}
+
 uint32 AuctionHouseBot::getElement(std::vector<uint32> const& pool, int index, uint32 botId, uint32 maxDup, AuctionHouseObject* auctionHouse)
 {
     if (pool.empty() || index < 0 || static_cast<size_t>(index) >= pool.size())
@@ -358,8 +617,11 @@ void AuctionHouseBot::Buy(Player* AHBplayer, AHBConfig* config, WorldSession* se
         // Determine maximum bid and skip auctions with too high a currentPrice.
         //
 
-        uint32 basePrice = static_cast<uint32>(config->UseBuyPriceForBuyer ? prototype->BuyPrice : prototype->SellPrice);
+        uint32 basePrice = static_cast<uint32>(config->UseBuyPriceForBuyer ? prototype->BuyPrice : NorgEffectiveBase(config, prototype));
         uint32 maximumBid = static_cast<uint32>(basePrice * pItem->GetCount() * config->GetBuyerPrice(prototype->Quality));
+        // NORG FORK: the SAME premium the seller applied. If these two ever
+        // disagree the spread moves, and the spread is the no-arbitrage invariant.
+        maximumBid = maximumBid * TradeGoodsPremium(config, prototype) / 100;
 
         //
         // NORG FORK: never pay more than a player could pay a VENDOR for the
@@ -396,6 +658,51 @@ void AuctionHouseBot::Buy(Player* AHBplayer, AHBConfig* config, WorldSession* se
                 }
 
                 maximumBid = vendorCost;
+            }
+        }
+
+        //
+        // NORG FORK: never pay more than the item can be bought FROM THE BOT for.
+        //
+        // The vendor cap above closed "buy from a vendor, sell to the bot". It cannot
+        // see the second loop, because it only fires for items a vendor stocks: the
+        // BOT ITSELF is a seller with effectively unlimited stock, and its two price
+        // settings were never checked against each other.
+        //
+        // Measured on Norg 2026-08-20, white quality, house 7:
+        //     seller  buyoutPrice = SellPrice * urand(minPriceWhite=150, maxPriceWhite=250) / 100
+        //     buyer   maximumBid  = SellPrice * buyerPriceWhite=3
+        // so the bot ASKS 1.5x-2.5x and BIDS 3x. The bid sits above the whole asking
+        // range, and the auction cut here is only 5% (15% * Rate.Auction.Cut 0.333333),
+        // nowhere near the gap. Buy its stock, relist, let it buy back: profit, and it
+        // restocks. 492 of the 2,625 white non-vendor listings up at the time were
+        // profitable this way; the reported case was Noble's Monocle (34827), bought
+        // at 18g against a 33.84g maximum bid.
+        //
+        // Capping at the bot's MINIMUM ask is what makes it airtight rather than
+        // merely unprofitable on average: the exploiter gets to choose which listing
+        // to buy, so the average ask is not the relevant number -- the cheapest is.
+        // At the cap, buying at that price and selling straight back returns 95% of
+        // it, which is a loss.
+        //
+        // (!) GATED TO ITEMS THE BOT ACTUALLY STOCKS, and that gate is the whole
+        // reason this is safe to ship. Applied unconditionally it would also slash
+        // what the buyer pays for genuine player loot the bot never sells -- punishing
+        // players for a bot-side defect. Same reasoning as the NpcItems gate above.
+        //
+        if (NorgEffectiveBase(config, prototype) > 0 && BotSellsItem(config, prototype))
+        {
+            uint32 botMinAsk = static_cast<uint32>(
+                NorgEffectiveBase(config, prototype) * pItem->GetCount() * config->GetMinPrice(prototype->Quality)
+                * TradeGoodsPremium(config, prototype) / 100 / 100);
+            if (botMinAsk > 0 && maximumBid > botMinAsk)
+            {
+                if (config->TraceBuyer)
+                {
+                    LOG_INFO("module", "AHBot [{}]: bot-ask cap on item {}: bid {} -> {}", _id, prototype->ItemId, maximumBid, botMinAsk);
+                }
+
+                maximumBid = botMinAsk;
             }
         }
 
@@ -938,11 +1245,13 @@ void AuctionHouseBot::Sell(Player* AHBplayer, AHBConfig* config)
             }
             else
             {
-                buyoutPrice = prototype->SellPrice;
+                buyoutPrice = NorgEffectiveBase(config, prototype);
             }
         }
 
         buyoutPrice = buyoutPrice * urand(config->GetMinPrice(prototype->Quality), config->GetMaxPrice(prototype->Quality));
+        // NORG FORK: a farmed material lists above trash of the same colour.
+        buyoutPrice = buyoutPrice * TradeGoodsPremium(config, prototype) / 100;
         buyoutPrice = buyoutPrice / 100;
 
         bidPrice    = buyoutPrice * urand(config->GetMinBidPrice(prototype->Quality), config->GetMaxBidPrice(prototype->Quality));
