@@ -23,6 +23,8 @@
 #include "Player.h"
 #include "WorldSession.h"
 #include "GameTime.h"
+#include <sstream>
+#include <unordered_map>
 #include "DatabaseEnv.h"
 #include "ScriptMgr.h"
 
@@ -171,6 +173,15 @@ static std::unordered_map<uint32, uint32> g_norgFlatBase;   // copper, bypasses 
 //
 static std::unordered_map<uint32, uint32> g_norgFarmCap;    // copper, ceiling on the BID
 static uint32 g_norgTwinkFloor = 0;                         // copper, floor for low-level BoE gear
+
+// Randomized buy delay -- declared here because BuildNorgValueTables reads the
+// config into them, and that runs well above the delay code itself.
+static bool     g_norgDelayReady   = false;
+static uint32   g_norgDelayEnabled = 1;
+static uint32   g_norgDelayTierA   = 10000;      // copper: below this, tier A
+static uint32   g_norgDelayTierB   = 200000;     // copper: below this, tier B
+static uint32   g_norgDelayTierC   = 2000000;    // copper: below this, tier C
+
 static bool g_norgValueBuilt = false;
 
 static void BuildNorgValueTables()
@@ -338,6 +349,14 @@ static void BuildNorgValueTables()
     // below the iconic tier (Krol Blade 1452g), and nowhere near retail twink pricing.
     g_norgTwinkFloor = sConfigMgr->GetOption<uint32>("AuctionHouseBot.TwinkFloorCopper", 25000);
 
+    // Randomized buy delay. Tier boundaries are what the BOT PAYS, in copper.
+    g_norgDelayEnabled = sConfigMgr->GetOption<uint32>("AuctionHouseBot.BuyDelay.Enable", 1);
+    g_norgDelayTierA   = sConfigMgr->GetOption<uint32>("AuctionHouseBot.BuyDelay.TierA", 10000);
+    g_norgDelayTierB   = sConfigMgr->GetOption<uint32>("AuctionHouseBot.BuyDelay.TierB", 200000);
+    g_norgDelayTierC   = sConfigMgr->GetOption<uint32>("AuctionHouseBot.BuyDelay.TierC", 2000000);
+    LOG_INFO("module", "AHBot NORG: buy delay {} -- tiers at {}c / {}c / {}c",
+             g_norgDelayEnabled ? "ENABLED" : "disabled", g_norgDelayTierA, g_norgDelayTierB, g_norgDelayTierC);
+
     uint32 const guardGold = sConfigMgr->GetOption<uint32>("AuctionHouseBot.GuardGoldPerKill", 4);
     uint32 capped = 0;
     if (guardGold > 0)
@@ -495,6 +514,343 @@ static bool BotSellsItem(AHBConfig* config, ItemTemplate const* prototype)
         case 6: return config->YellowItemsBin.count(prototype->ItemId) || config->YellowTradeGoodsBin.count(prototype->ItemId);
         default: return false;
     }
+}
+
+//
+// NORG FORK: the ONE place the bot bid is computed. Extracted from Buy() so the
+// randomized buy delay can tier an auction by what it is actually worth WITHOUT
+// duplicating this arithmetic. Duplicating it is exactly how the NorgAHValue addon
+// drifted a full rarity band out of step with the server -- silently, because both
+// numbers looked plausible. One function, two callers, no drift.
+//
+static uint32 NorgMaxBid(AHBConfig* config, ItemTemplate const* prototype, uint32 stackCount, uint32 botId, bool trace)
+{
+    if (!prototype || stackCount == 0)
+    {
+        return 0;
+    }
+
+        uint32 basePrice = static_cast<uint32>(config->UseBuyPriceForBuyer ? prototype->BuyPrice : NorgEffectiveBase(config, prototype));
+        //
+        // (!) EVERY PRODUCT HERE IS 64-BIT ON PURPOSE. In uint32 this arithmetic
+        // OVERFLOWS and the wrapped value silently becomes the price. Measured on
+        // Flurry Axe: base 74070 x 2500 x 100 = 18,517,500,000, which wraps to
+        // 1,337,630,816 and divides down to 133,763 -- so the bot offered 13g for an
+        // item worth 148g. It bit the bot-ask cap below, and it bites ANY item whose
+        // base is over ~1.7g, which is most gear. The seller path was already uint64,
+        // which is why listings looked correct while the BUY side was wrong.
+        //
+        uint64 bid64 = static_cast<uint64>(basePrice) * stackCount * config->GetBuyerPrice(prototype->Quality);
+        // NORG FORK: the SAME premium the seller applied. If these two ever
+        // disagree the spread moves, and the spread is the no-arbitrage invariant.
+        bid64 = bid64 * TradeGoodsPremium(config, prototype) / 100;
+        uint32 maximumBid = (bid64 > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<uint32>(bid64);
+
+        //
+        // NORG FORK: never pay more than a player could pay a VENDOR for the
+        // same goods.
+        //
+        // Without this the buyer is an infinite money printer. BuyPrice is very
+        // nearly always 4x SellPrice (measured across ~2,000 vendor items on
+        // Norg: 1,052 sit at exactly 4.0, the rest higher), and the bid is
+        // SellPrice * multiplier -- so ANY buyer multiplier above 4 makes
+        // "buy from vendor, list, let the bot buy it" profitable, repeatably,
+        // against unlimited vendor stock. Measured worst case before this fix:
+        // Reins of the Grand Ice Mammoth cost 10,000g from a vendor and the bot
+        // would bid 37,500g. 900+ vendor items were profitable this way.
+        //
+        // The blunt alternative is clamping every multiplier to <= 4, but that
+        // throws away the entire rarity gradient -- an epic drop no vendor sells
+        // can never be arbitraged at any multiplier, so there is no reason to
+        // punish it. Capping at vendor cost is what an actual buyer does: nobody
+        // pays above retail for something sitting on a shelf.
+        //
+        // Note this binds ONLY where the exploit exists. For an item whose
+        // multiplier * SellPrice already falls below BuyPrice the cap is inert,
+        // which is every non-vendor item and most low-quality vendor stock.
+        //
+        if (prototype->BuyPrice > 0 && config->NpcItems.find(prototype->ItemId) != config->NpcItems.end())
+        {
+            uint32 vendorCost = static_cast<uint32>(prototype->BuyPrice) * stackCount;
+
+            if (maximumBid > vendorCost)
+            {
+                if (trace)
+                {
+                    LOG_INFO("module", "AHBot [{}]: vendor cap on item {}: bid {} -> {}", botId, prototype->ItemId, maximumBid, vendorCost);
+                }
+
+                maximumBid = vendorCost;
+            }
+        }
+
+        //
+        // NORG FORK: never pay more than the item can be bought FROM THE BOT for.
+        //
+        // The vendor cap above closed "buy from a vendor, sell to the bot". It cannot
+        // see the second loop, because it only fires for items a vendor stocks: the
+        // BOT ITSELF is a seller with effectively unlimited stock, and its two price
+        // settings were never checked against each other.
+        //
+        // Measured on Norg 2026-08-20, white quality, house 7:
+        //     seller  buyoutPrice = SellPrice * urand(minPriceWhite=150, maxPriceWhite=250) / 100
+        //     buyer   maximumBid  = SellPrice * buyerPriceWhite=3
+        // so the bot ASKS 1.5x-2.5x and BIDS 3x. The bid sits above the whole asking
+        // range, and the auction cut here is only 5% (15% * Rate.Auction.Cut 0.333333),
+        // nowhere near the gap. Buy its stock, relist, let it buy back: profit, and it
+        // restocks. 492 of the 2,625 white non-vendor listings up at the time were
+        // profitable this way; the reported case was Noble's Monocle (34827), bought
+        // at 18g against a 33.84g maximum bid.
+        //
+        // Capping at the bot's MINIMUM ask is what makes it airtight rather than
+        // merely unprofitable on average: the exploiter gets to choose which listing
+        // to buy, so the average ask is not the relevant number -- the cheapest is.
+        // At the cap, buying at that price and selling straight back returns 95% of
+        // it, which is a loss.
+        //
+        // (!) GATED TO ITEMS THE BOT ACTUALLY STOCKS, and that gate is the whole
+        // reason this is safe to ship. Applied unconditionally it would also slash
+        // what the buyer pays for genuine player loot the bot never sells -- punishing
+        // players for a bot-side defect. Same reasoning as the NpcItems gate above.
+        //
+        if (NorgEffectiveBase(config, prototype) > 0 && BotSellsItem(config, prototype))
+        {
+            uint64 const botMinAsk64 =
+                static_cast<uint64>(NorgEffectiveBase(config, prototype)) * stackCount
+                * config->GetMinPrice(prototype->Quality)
+                * TradeGoodsPremium(config, prototype) / 100 / 100;
+            uint32 const botMinAsk = (botMinAsk64 > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<uint32>(botMinAsk64);
+            if (botMinAsk > 0 && maximumBid > botMinAsk)
+            {
+                if (trace)
+                {
+                    LOG_INFO("module", "AHBot [{}]: bot-ask cap on item {}: bid {} -> {}", botId, prototype->ItemId, maximumBid, botMinAsk);
+                }
+
+                maximumBid = botMinAsk;
+            }
+        }
+
+        //
+        // NORG FORK: farm cap. Last of the three ceilings, applied after the vendor and
+        // bot-ask caps so it can only ever lower the bid further. Scaled by stack size --
+        // the cap is gold-per-kill and a stack of N represents N drops.
+        //
+        {
+            auto fc = g_norgFarmCap.find(prototype->ItemId);
+            if (fc != g_norgFarmCap.end())
+            {
+                uint64 const farmCap = uint64(fc->second) * uint64(stackCount);
+                if (farmCap > 0 && uint64(maximumBid) > farmCap)
+                {
+                    if (trace)
+                    {
+                        LOG_INFO("module", "AHBot [{}]: farm cap on item {}: bid {} -> {}", botId, prototype->ItemId, maximumBid, farmCap);
+                    }
+                    maximumBid = static_cast<uint32>(farmCap);
+                }
+            }
+        }
+
+    return maximumBid;
+}
+
+//
+// ===========================================================================
+// NORG FORK: RANDOMIZED BUY DELAY
+//
+// Without it the bot buys a player auction within ONE MINUTE of it appearing.
+// Measured 2026-08-21 on a real session: 45 items sold in 54 minutes, 34 of the
+// 44 gaps exactly 60-61s, a blue selling BEFORE the whites listed after it. That
+// is a vending machine, not a market, and it does two bad things -- it makes
+// selling feel weightless, and it denies every other player any chance to buy the
+// item, because it is gone before a second person could plausibly see it.
+//
+// (!) THE DELAY IS TIERED BY WHAT THE ITEM IS WORTH, not by quality. Cheap
+// materials clear fast because nobody was ever going to race you for a stack of
+// linen and waiting on it just makes farming a chore. Expensive items linger,
+// because that is exactly where a human buyer might want to intervene.
+//
+// (!) THE TWO EXPENSIVE TIERS ARE A FRACTION OF THE AUCTION'S OWN REMAINING TIME,
+// NOT AN ABSOLUTE. An absolute delay strands listings: with a 8-24h roll against a
+// 12h listing, 75% of them expire unsold and the seller eats the deposit -- and it
+// punishes exactly the player who never touched the duration dropdown. A fraction
+// of what is LEFT is under the expiry by construction, for any fraction below 1.
+//
+// (!) ELIGIBILITY IS PERSISTED, NOT RECOMPUTED. Rolling again on every restart
+// would re-roll against the REMAINING time each time, so each restart pushes the
+// sale later and a server restarted often would starve an auction to expiry.
+//
+// (!) INELIGIBLE AUCTIONS ARE REMOVED FROM THE CANDIDATE SET, NOT SKIPPED INSIDE
+// THE LOOP. The loop takes begin() -- the lowest auction id -- and a `continue`
+// still consumes one of the GetBidsPerInterval() slots, so one waiting auction at
+// the head of the queue would block every auction behind it. Simulated over 8,000
+// trials: naive skip gave a first sale at 130 min and silences up to 136 min,
+// filtering first gave 28 min and 51 min for the same rolls.
+// ===========================================================================
+//
+
+static void NorgEnsureDelayTable()
+{
+    if (g_norgDelayReady)
+    {
+        return;
+    }
+
+    g_norgDelayReady = true;
+
+    //
+    // Created here rather than shipped as a migration because the auction tables
+    // live in the CHARACTER database, which this module has no migration path
+    // into. Self-healing beats a migration that a fresh deploy can silently miss.
+    //
+    CharacterDatabase.DirectExecute(
+        "CREATE TABLE IF NOT EXISTS mod_ahbot_buy_delay ("
+        "  auctionId   INT UNSIGNED NOT NULL PRIMARY KEY,"
+        "  eligible_at INT UNSIGNED NOT NULL"
+        ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+
+}
+
+//
+// Removes from `candidates` every auction that has not yet served its delay, and
+// rolls a delay for any auction seen here for the first time.
+//
+static void NorgApplyBuyDelay(AHBConfig* config, AuctionHouseObject* ah, std::set<uint32>& candidates, uint32 botId)
+{
+    if (!g_norgDelayEnabled || candidates.empty())
+    {
+        return;
+    }
+
+    NorgEnsureDelayTable();
+
+    //
+    // (!) PRUNE EVERY PASS, not once at startup. A row outlives its auction the moment
+    // the auction is bought or expires, and a create-once cleanup leaves them to pile up
+    // until the next restart -- which on a long-lived server is never. Only PLAYER
+    // auctions ever get a row, so this table is tiny and the delete is cheap.
+    //
+    CharacterDatabase.Execute(
+        "DELETE FROM mod_ahbot_buy_delay WHERE auctionId NOT IN (SELECT id FROM auctionhouse)");
+
+    uint32 const now = static_cast<uint32>(GameTime::GetGameTime().count());
+
+    std::ostringstream idList;
+    for (std::set<uint32>::const_iterator i = candidates.begin(); i != candidates.end(); ++i)
+    {
+        if (i != candidates.begin())
+        {
+            idList << ',';
+        }
+        idList << *i;
+    }
+
+    std::unordered_map<uint32, uint32> known;
+    if (QueryResult r = CharacterDatabase.Query(
+            "SELECT auctionId, eligible_at FROM mod_ahbot_buy_delay WHERE auctionId IN ({})", idList.str()))
+    {
+        do
+        {
+            Field* f = r->Fetch();
+            known[f[0].Get<uint32>()] = f[1].Get<uint32>();
+        } while (r->NextRow());
+    }
+
+    std::set<uint32> eligible;
+
+    for (uint32 const id : candidates)
+    {
+        auto it = known.find(id);
+
+        if (it == known.end())
+        {
+            //
+            // First sighting. Tier it by what the bot would actually pay, using the
+            // SAME function the buy loop uses so the two can never disagree.
+            //
+            AuctionEntry* auction = ah ? ah->GetAuction(id) : nullptr;
+            if (!auction)
+            {
+                continue;
+            }
+
+            Item* pItem = sAuctionMgr->GetAItem(auction->item_guid);
+            ItemTemplate const* prototype = sObjectMgr->GetItemTemplate(auction->item_template);
+            if (!pItem || !prototype)
+            {
+                continue;
+            }
+
+            uint32 const worth = NorgMaxBid(config, prototype, pItem->GetCount(), botId, config->TraceBuyer);
+
+            //
+            // Remaining life of THIS auction. Every fraction below is taken from
+            // what is left, so the eligibility time is always before the expiry.
+            //
+            uint32 const expire    = static_cast<uint32>(auction->expire_time);
+            uint32 const remaining = (expire > now) ? (expire - now) : 0;
+            if (remaining == 0)
+            {
+                continue;
+            }
+
+            uint32 delay;
+
+            if (worth < g_norgDelayTierA)
+            {
+                delay = urand(5, 30) * MINUTE;          // A: materials and trash
+            }
+            else if (worth < g_norgDelayTierB)
+            {
+                delay = urand(60, 240) * MINUTE;        // B: ordinary gear
+            }
+            else if (worth < g_norgDelayTierC)
+            {
+                delay = remaining * urand(20, 50) / 100;   // C: good gear
+            }
+            else
+            {
+                delay = remaining * urand(50, 97) / 100;   // D: chase items
+            }
+
+            //
+            // (!) The absolute tiers still have to respect the expiry. A 4h roll
+            // against an auction with 20 minutes left would strand it.
+            //
+            uint32 const ceiling = remaining * 3 / 4;
+            if (delay > ceiling)
+            {
+                delay = ceiling;
+            }
+
+            uint32 const eligibleAt = now + delay;
+
+            CharacterDatabase.Execute(
+                "INSERT INTO mod_ahbot_buy_delay (auctionId, eligible_at) VALUES ({}, {}) "
+                "ON DUPLICATE KEY UPDATE eligible_at = VALUES(eligible_at)", id, eligibleAt);
+
+            if (config->TraceBuyer)
+            {
+                LOG_INFO("module", "AHBot [{}]: delay rolled for auction {} worth {}c -> eligible in {}s",
+                         botId, id, worth, delay);
+            }
+
+            if (eligibleAt <= now)
+            {
+                eligible.insert(id);
+            }
+
+            continue;
+        }
+
+        if (it->second <= now)
+        {
+            eligible.insert(id);
+        }
+    }
+
+    candidates.swap(eligible);
 }
 
 uint32 AuctionHouseBot::getElement(std::vector<uint32> const& pool, int index, uint32 botId, uint32 maxDup, AuctionHouseObject* auctionHouse)
@@ -712,6 +1068,24 @@ void AuctionHouseBot::Buy(Player* AHBplayer, AHBConfig* config, WorldSession* se
     }
 
     //
+    // NORG FORK: hold back auctions that have not served their randomized delay.
+    // Done HERE, before the loop, because the loop consumes a bid slot even on a
+    // continue -- skipping inside it would let one waiting auction at the head of
+    // the queue block everything behind it.
+    //
+    NorgApplyBuyDelay(config, auctionHouseObject, auctionsGuidsToConsider, _id);
+
+    if (auctionsGuidsToConsider.empty())
+    {
+        if (config->TraceBuyer)
+        {
+            LOG_INFO("module", "AHBot [{}]: every candidate auction is still serving its delay", _id);
+        }
+
+        return;
+    }
+
+    //
     // Perform the operation for a maximum amount of bids attempts configured
     //
 
@@ -787,115 +1161,7 @@ void AuctionHouseBot::Buy(Player* AHBplayer, AHBConfig* config, WorldSession* se
         // Determine maximum bid and skip auctions with too high a currentPrice.
         //
 
-        uint32 basePrice = static_cast<uint32>(config->UseBuyPriceForBuyer ? prototype->BuyPrice : NorgEffectiveBase(config, prototype));
-        uint32 maximumBid = static_cast<uint32>(basePrice * pItem->GetCount() * config->GetBuyerPrice(prototype->Quality));
-        // NORG FORK: the SAME premium the seller applied. If these two ever
-        // disagree the spread moves, and the spread is the no-arbitrage invariant.
-        maximumBid = maximumBid * TradeGoodsPremium(config, prototype) / 100;
-
-        //
-        // NORG FORK: never pay more than a player could pay a VENDOR for the
-        // same goods.
-        //
-        // Without this the buyer is an infinite money printer. BuyPrice is very
-        // nearly always 4x SellPrice (measured across ~2,000 vendor items on
-        // Norg: 1,052 sit at exactly 4.0, the rest higher), and the bid is
-        // SellPrice * multiplier -- so ANY buyer multiplier above 4 makes
-        // "buy from vendor, list, let the bot buy it" profitable, repeatably,
-        // against unlimited vendor stock. Measured worst case before this fix:
-        // Reins of the Grand Ice Mammoth cost 10,000g from a vendor and the bot
-        // would bid 37,500g. 900+ vendor items were profitable this way.
-        //
-        // The blunt alternative is clamping every multiplier to <= 4, but that
-        // throws away the entire rarity gradient -- an epic drop no vendor sells
-        // can never be arbitraged at any multiplier, so there is no reason to
-        // punish it. Capping at vendor cost is what an actual buyer does: nobody
-        // pays above retail for something sitting on a shelf.
-        //
-        // Note this binds ONLY where the exploit exists. For an item whose
-        // multiplier * SellPrice already falls below BuyPrice the cap is inert,
-        // which is every non-vendor item and most low-quality vendor stock.
-        //
-        if (prototype->BuyPrice > 0 && config->NpcItems.find(prototype->ItemId) != config->NpcItems.end())
-        {
-            uint32 vendorCost = static_cast<uint32>(prototype->BuyPrice) * pItem->GetCount();
-
-            if (maximumBid > vendorCost)
-            {
-                if (config->TraceBuyer)
-                {
-                    LOG_INFO("module", "AHBot [{}]: vendor cap on item {}: bid {} -> {}", _id, prototype->ItemId, maximumBid, vendorCost);
-                }
-
-                maximumBid = vendorCost;
-            }
-        }
-
-        //
-        // NORG FORK: never pay more than the item can be bought FROM THE BOT for.
-        //
-        // The vendor cap above closed "buy from a vendor, sell to the bot". It cannot
-        // see the second loop, because it only fires for items a vendor stocks: the
-        // BOT ITSELF is a seller with effectively unlimited stock, and its two price
-        // settings were never checked against each other.
-        //
-        // Measured on Norg 2026-08-20, white quality, house 7:
-        //     seller  buyoutPrice = SellPrice * urand(minPriceWhite=150, maxPriceWhite=250) / 100
-        //     buyer   maximumBid  = SellPrice * buyerPriceWhite=3
-        // so the bot ASKS 1.5x-2.5x and BIDS 3x. The bid sits above the whole asking
-        // range, and the auction cut here is only 5% (15% * Rate.Auction.Cut 0.333333),
-        // nowhere near the gap. Buy its stock, relist, let it buy back: profit, and it
-        // restocks. 492 of the 2,625 white non-vendor listings up at the time were
-        // profitable this way; the reported case was Noble's Monocle (34827), bought
-        // at 18g against a 33.84g maximum bid.
-        //
-        // Capping at the bot's MINIMUM ask is what makes it airtight rather than
-        // merely unprofitable on average: the exploiter gets to choose which listing
-        // to buy, so the average ask is not the relevant number -- the cheapest is.
-        // At the cap, buying at that price and selling straight back returns 95% of
-        // it, which is a loss.
-        //
-        // (!) GATED TO ITEMS THE BOT ACTUALLY STOCKS, and that gate is the whole
-        // reason this is safe to ship. Applied unconditionally it would also slash
-        // what the buyer pays for genuine player loot the bot never sells -- punishing
-        // players for a bot-side defect. Same reasoning as the NpcItems gate above.
-        //
-        if (NorgEffectiveBase(config, prototype) > 0 && BotSellsItem(config, prototype))
-        {
-            uint32 botMinAsk = static_cast<uint32>(
-                NorgEffectiveBase(config, prototype) * pItem->GetCount() * config->GetMinPrice(prototype->Quality)
-                * TradeGoodsPremium(config, prototype) / 100 / 100);
-            if (botMinAsk > 0 && maximumBid > botMinAsk)
-            {
-                if (config->TraceBuyer)
-                {
-                    LOG_INFO("module", "AHBot [{}]: bot-ask cap on item {}: bid {} -> {}", _id, prototype->ItemId, maximumBid, botMinAsk);
-                }
-
-                maximumBid = botMinAsk;
-            }
-        }
-
-        //
-        // NORG FORK: farm cap. Last of the three ceilings, applied after the vendor and
-        // bot-ask caps so it can only ever lower the bid further. Scaled by stack size --
-        // the cap is gold-per-kill and a stack of N represents N drops.
-        //
-        {
-            auto fc = g_norgFarmCap.find(prototype->ItemId);
-            if (fc != g_norgFarmCap.end())
-            {
-                uint64 const farmCap = uint64(fc->second) * uint64(pItem->GetCount());
-                if (farmCap > 0 && uint64(maximumBid) > farmCap)
-                {
-                    if (config->TraceBuyer)
-                    {
-                        LOG_INFO("module", "AHBot [{}]: farm cap on item {}: bid {} -> {}", _id, prototype->ItemId, maximumBid, farmCap);
-                    }
-                    maximumBid = static_cast<uint32>(farmCap);
-                }
-            }
-        }
+        uint32 maximumBid = NorgMaxBid(config, prototype, pItem->GetCount(), _id, config->TraceBuyer);
 
         if (config->TraceBuyer)
         {
