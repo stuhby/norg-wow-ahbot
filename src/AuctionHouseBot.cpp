@@ -170,6 +170,7 @@ static std::unordered_map<uint32, uint32> g_norgFlatBase;   // copper, bypasses 
 // ask instead would invert it and create the very exploit this exists to stop.
 //
 static std::unordered_map<uint32, uint32> g_norgFarmCap;    // copper, ceiling on the BID
+static uint32 g_norgTwinkFloor = 0;                         // copper, floor for low-level BoE gear
 static bool g_norgValueBuilt = false;
 
 static void BuildNorgValueTables()
@@ -332,6 +333,11 @@ static void BuildNorgValueTables()
     // a mob of the relevant level drops here (measured: 0.034g at 40-49, 0.049g at 50-59),
     // which leaves rare-drop farming clearly worthwhile without making it a printer.
     //
+    // Twink floor, in COPPER. 25000 = 2.5g base, which lands a 1-19 blue at 30g, a
+    // 20-29 blue at 40g and a 30-39 blue at 50g -- worth chasing, an order of magnitude
+    // below the iconic tier (Krol Blade 1452g), and nowhere near retail twink pricing.
+    g_norgTwinkFloor = sConfigMgr->GetOption<uint32>("AuctionHouseBot.TwinkFloorCopper", 25000);
+
     uint32 const guardGold = sConfigMgr->GetOption<uint32>("AuctionHouseBot.GuardGoldPerKill", 4);
     uint32 capped = 0;
     if (guardGold > 0)
@@ -340,9 +346,9 @@ static void BuildNorgValueTables()
             "SELECT Item, MAX(c) FROM ("
             "  SELECT clt.Item Item, MAX(clt.Chance) c FROM creature_loot_template clt"
             "    JOIN creature_template ct ON ct.entry = clt.Entry"
-            "   WHERE clt.Item>0 AND clt.Chance>0 AND ct.rank<>3"
-            "     AND EXISTS (SELECT 1 FROM creature c WHERE c.id=ct.entry"
-            "                  AND c.map NOT IN (SELECT map FROM instance_template))"
+            "   WHERE clt.Item>0 AND clt.Chance>0 AND ct.rank NOT IN (2,3)"
+            "     AND (SELECT COUNT(*) FROM creature c WHERE c.id=ct.entry"
+            "           AND c.map NOT IN (SELECT map FROM instance_template)) >= 5"
             "   GROUP BY clt.Item"
             "  UNION ALL SELECT Item, MAX(Chance) FROM fishing_loot_template  WHERE Item>0 AND Chance>0 GROUP BY Item"
             "  UNION ALL SELECT Item, MAX(Chance) FROM skinning_loot_template WHERE Item>0 AND Chance>0 GROUP BY Item"
@@ -355,9 +361,9 @@ static void BuildNorgValueTables()
             "      ON g.Entry=r.Entry AND g.GroupId=r.GroupId"
             "    JOIN creature_loot_template p ON p.Reference=r.Entry"
             "    JOIN creature_template ct2 ON ct2.entry=p.Entry"
-            "   WHERE r.Item>0 AND p.Chance>0 AND ct2.rank<>3"
-            "     AND EXISTS (SELECT 1 FROM creature c2 WHERE c2.id=ct2.entry"
-            "                  AND c2.map NOT IN (SELECT map FROM instance_template))"
+            "   WHERE r.Item>0 AND p.Chance>0 AND ct2.rank NOT IN (2,3)"
+            "     AND (SELECT COUNT(*) FROM creature c2 WHERE c2.id=ct2.entry"
+            "           AND c2.map NOT IN (SELECT map FROM instance_template)) >= 5"
             "   GROUP BY r.Item"
             ") u GROUP BY Item");
         if (fc)
@@ -433,7 +439,42 @@ static uint32 NorgEffectiveBase(AHBConfig* config, ItemTemplate const* prototype
     auto rep = g_norgRep.find(prototype->ItemId);
     if (rep != g_norgRep.end())    { mult *= rep->second; }
 
-    return static_cast<uint32>(prototype->SellPrice * mult);
+    uint32 base = static_cast<uint32>(prototype->SellPrice * mult);
+
+    //
+    // (!) TWINK FLOOR. Low-level BoE gear is among the most sought-after tradeable
+    // content in the game and the formula prices it at NOTHING: measured, the 53 BoE
+    // blues in the 1-19 bracket average 2g, and SHADOWFANG -- the best known twink
+    // weapon there is -- vendors for 30 SILVER and so paid 3.6g before its band.
+    //
+    // (!) IT IS A FLOOR, NOT A MULTIPLIER, AND THAT IS THE WHOLE POINT. SellPrice is
+    // derived from item level, so a level-19 blue starts orders of magnitude below a
+    // level-60 one. Even the full x4 reputation tier only lifts Shadowfang to 8g. Same
+    // wall as the Hyacinth Macaw above: a multiplier cannot repair a base that is wrong
+    // by orders of magnitude, only a price can.
+    //
+    // (!) APPLIED TO THE BASE, so the ask rises with the bid and the no-arbitrage
+    // invariant (bid < min ask) is untouched. Flooring the bid alone would invert it.
+    //
+    // Safe from farming BY MEASUREMENT, not by hope: 50 of the 54 items in the 1-19
+    // bracket have NO grindable open-world source at all, and the four that do drop at
+    // 0.04-0.06%, where the farm cap sits above 6000g and never binds. The farm cap runs
+    // AFTER this, so any twink item that IS farmable still gets pulled back down.
+    //
+    if (g_norgTwinkFloor > 0 && prototype->Quality >= ITEM_QUALITY_RARE
+        && prototype->Bonding == BIND_WHEN_EQUIPPED
+        && prototype->RequiredLevel >= 1 && prototype->RequiredLevel <= 39)
+    {
+        // Scales with the bracket so a 39 twink outranks a 19 twink, and the existing
+        // formula still wins wherever it is already higher -- the floor lifts the bottom,
+        // it never flattens the ordering above it.
+        uint32 const bracket = (prototype->RequiredLevel <= 19) ? 0
+                             : (prototype->RequiredLevel <= 29) ? 1 : 2;
+        uint32 const floorBase = g_norgTwinkFloor + (g_norgTwinkFloor * bracket) / 3;
+        if (base < floorBase) { base = floorBase; }
+    }
+
+    return base;
 }
 
 static bool BotSellsItem(AHBConfig* config, ItemTemplate const* prototype)
