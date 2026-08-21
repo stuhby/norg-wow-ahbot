@@ -152,6 +152,24 @@ static uint32 TradeGoodsPremium(AHBConfig* config, ItemTemplate const* prototype
 static std::unordered_map<uint32, float>  g_norgRarity;
 static std::unordered_map<uint32, float>  g_norgRep;
 static std::unordered_map<uint32, uint32> g_norgFlatBase;   // copper, bypasses both
+//
+// (!) FARM CAP -- the ceiling on what the bot will PAY for an item, derived from how
+// fast the item can actually be farmed. Without it the value layer can be pointed at a
+// bad loot row and turned into a money printer: Obsidian Greathelm is an EPIC that drops
+// at 4-9% from level 18-24 NORMAL mobs, which at its unguarded price is ~16g per kill
+// against a 0.009g norm for that level -- about 1800x. Blue Dragonspawn (npc 193, 7 live
+// spawns) likewise drops ilvl-100 TBC epics at 30% and 70%.
+//
+// (!) ONLY OPEN-WORLD, NON-BOSS SOURCES COUNT. A raid or dungeon boss is lockout-gated,
+// so its drop rate says nothing about farmability -- counting those flagged 780 items
+// (every Icecrown 5-man epic) as exploitable when none of them are. Instanced maps come
+// from instance_template; rank 3 is excluded separately for world bosses.
+//
+// (!) IT CAPS THE BID ONLY, NEVER THE ASK. Lowering a bid can only WIDEN the spread, so
+// the no-arbitrage invariant (bid < min ask) is preserved by construction. Capping the
+// ask instead would invert it and create the very exploit this exists to stop.
+//
+static std::unordered_map<uint32, uint32> g_norgFarmCap;    // copper, ceiling on the BID
 static bool g_norgValueBuilt = false;
 
 static void BuildNorgValueTables()
@@ -240,9 +258,34 @@ static void BuildNorgValueTables()
         16799, 16802, 16804, 16806, 16817, 16819, 16825, 16827,
         16828, 16830, 16838, 16840, 16850, 16851, 16857, 16858, 16861, 16864,
         /* --- TBC BoE --- */
-        24122, 24123, 30044, 32540, 32541,
+        //
+        // (!) 24122 Coronet of Verdant Flame and 24123 Circlet of Arcane Might were
+        // REMOVED 2026-08-21. Not for taste -- npc 193 Blue Dragonspawn, a level 50-51
+        // elite with 7 live spawns on Kalimdor, drops them at 30% and 70%, alongside
+        // other TBC items (ilvl 84-100) that have no business on a vanilla creature.
+        // That loot row is a DATA ANOMALY and it is farmable: even uncurated the pair
+        // pays ~43g per kill against a 0.049g norm for that level. A x2.5 here would
+        // have multiplied an existing exploit. Fix the loot table before re-adding.
+        //
+        30044, 32540, 32541,
         /* --- WotLK BoE --- */
         39194, 39235, 39283, 39310, 50069,
+        //
+        // --- vanilla world-drop epics, added 2026-08-21. Same family as the entries
+        // above. All sit at 0.1-0.475% AGGREGATE availability with vendor prices under
+        // 10g, and their only loot rows are reference-table rows at Chance 0, so the
+        // automatic rarity band cannot see them at all -- the bot was paying 10-60g for
+        // an epic. Fiery War Axe and Flurry Axe are the best known. Farming them is not
+        // a gold exploit: at 0.375% availability, 148g per Flurry Axe works out to about
+        // 0.55g per kill, well under simply killing things for coin.
+        //
+        870,   /* Fiery War Axe               */ 869,   /* Dazzling Longsword          */
+        873,   /* Staff of Jordan             */ 1204,  /* The Green Tower             */
+        2801,  /* Blade of Hanna              */ 2164,  /* Gut Ripper                  */
+        868,   /* Ardent Custodian            */ 1169,  /* Blackskull Shield           */
+        1447,  /* Ring of Saviors             */ 940,   /* Robes of Insight            */
+        867,   /* Gloves of Holy Might        */ 1980,  /* Underworld Band             */
+        871,   /* Flurry Axe                  */
     };
 
     for (uint32 id : iconic)    { g_norgRep[id] = 4.0f;  }
@@ -257,7 +300,93 @@ static void BuildNorgValueTables()
     // 40g base x the quality-4 buyer multiplier (20) = 800g paid, ~1450g to buy.
     //
     g_norgFlatBase[8494] = 400000;   /* Parrot Cage (Hyacinth Macaw) */
+    //
+    // (!) RARE COMPANION PETS, added 2026-08-21. SAME REASON AS THE MACAW ABOVE, and the
+    // inversion it caused was measurable: the bot paid 37.5g for a Calico Cat -- a pet a
+    // VENDOR sells on demand -- and 0.8g for an Azure Whelpling, one of the rarest drops
+    // in the game. Vanity items carry a vendor price near zero no matter how sought after
+    // they are, so neither the rarity band nor a reputation multiplier can reach a sane
+    // number; only a flat base can. Vendor-stocked pets are deliberately NOT listed here:
+    // the NpcItems vendor cap already handles them.
+    //
+    // (!) EVERY VALUE BELOW IS CHEESE-GUARDED at price x drop_chance <= ~1.5g per kill,
+    // so farming one is never better than ordinary killing. The guard BINDS on the last
+    // four -- their fame would justify more, but their drop rate does not permit it. Do
+    // not raise these without redoing that arithmetic; Black Tabby at 16.79% is a 9g pet
+    // precisely because it drops often enough to be farmed.
+    //
+    g_norgFlatBase[29960] =  500000;   /* Captured Firefly              0.05%  -> 150g */
+    g_norgFlatBase[34535] = 1333333;   /* Azure Whelpling               0.10%  -> 400g */
+    g_norgFlatBase[10822] = 1000000;   /* Dark Whelpling                0.10%  -> 300g */
+    g_norgFlatBase[8498]  = 1000000;   /* Tiny Emerald Whelpling        0.10%  -> 300g */
+    g_norgFlatBase[48116] =  500000;   /* Gundrak Hatchling             0.10%  -> 150g */
+    g_norgFlatBase[48126] =  666666;   /* Razzashi Hatchling            0.20%  -> 200g */
+    g_norgFlatBase[8499]  =  500000;   /* Tiny Crimson Whelpling        1.00%  -> 150g guard */
+    g_norgFlatBase[20769] =  263157;   /* Disgusting Oozeling           1.90%  ->  79g guard */
+    g_norgFlatBase[8492]  =  142045;   /* Parrot Cage (Green Wing Macaw) 3.52% ->  43g guard */
+    g_norgFlatBase[8491]  =   29779;   /* Cat Carrier (Black Tabby)    16.79%  ->   9g guard */
 
+    //
+    // Farm cap. GuardGoldPerKill is what a player may earn per kill by farming an item
+    // for the bot; anything above it is priced down. Default 4g, roughly 10x the raw gold
+    // a mob of the relevant level drops here (measured: 0.034g at 40-49, 0.049g at 50-59),
+    // which leaves rare-drop farming clearly worthwhile without making it a printer.
+    //
+    uint32 const guardGold = sConfigMgr->GetOption<uint32>("AuctionHouseBot.GuardGoldPerKill", 4);
+    uint32 capped = 0;
+    if (guardGold > 0)
+    {
+        QueryResult fc = WorldDatabase.Query(
+            "SELECT Item, MAX(c) FROM ("
+            "  SELECT clt.Item Item, MAX(clt.Chance) c FROM creature_loot_template clt"
+            "    JOIN creature_template ct ON ct.entry = clt.Entry"
+            "   WHERE clt.Item>0 AND clt.Chance>0 AND ct.rank<>3"
+            "     AND EXISTS (SELECT 1 FROM creature c WHERE c.id=ct.entry"
+            "                  AND c.map NOT IN (SELECT map FROM instance_template))"
+            "   GROUP BY clt.Item"
+            "  UNION ALL SELECT Item, MAX(Chance) FROM fishing_loot_template  WHERE Item>0 AND Chance>0 GROUP BY Item"
+            "  UNION ALL SELECT Item, MAX(Chance) FROM skinning_loot_template WHERE Item>0 AND Chance>0 GROUP BY Item"
+            "  UNION ALL"
+            "  SELECT r.Item, MAX(p.Chance*(CASE WHEN r.Chance>0 THEN r.Chance"
+            "                                    WHEN g.z>0 THEN 100.0/g.z ELSE 100.0 END)/100.0)"
+            "    FROM reference_loot_template r"
+            "    JOIN (SELECT Entry,GroupId,SUM(CASE WHEN Chance=0 THEN 1 ELSE 0 END) z"
+            "            FROM reference_loot_template GROUP BY Entry,GroupId) g"
+            "      ON g.Entry=r.Entry AND g.GroupId=r.GroupId"
+            "    JOIN creature_loot_template p ON p.Reference=r.Entry"
+            "    JOIN creature_template ct2 ON ct2.entry=p.Entry"
+            "   WHERE r.Item>0 AND p.Chance>0 AND ct2.rank<>3"
+            "     AND EXISTS (SELECT 1 FROM creature c2 WHERE c2.id=ct2.entry"
+            "                  AND c2.map NOT IN (SELECT map FROM instance_template))"
+            "   GROUP BY r.Item"
+            ") u GROUP BY Item");
+        if (fc)
+        {
+            do
+            {
+                Field* f = fc->Fetch();
+                uint32 const item = f[0].Get<uint32>();
+                float  const pct  = f[1].Get<float>();
+                if (pct <= 0.0f)
+                {
+                    continue;
+                }
+                //
+                // cap = guard gold per kill / drop chance. A 0.02% drop yields a cap in the
+                // tens of thousands of gold, i.e. no practical ceiling; only genuinely
+                // farmable rates produce a cap that ever binds.
+                //
+                double const cap = (double(guardGold) * 10000.0) / (double(pct) / 100.0);
+                if (cap < 4294967295.0)
+                {
+                    g_norgFarmCap[item] = static_cast<uint32>(cap);
+                    ++capped;
+                }
+            } while (fc->NextRow());
+        }
+    }
+
+    LOG_INFO("module", "AHBot NORG: farm cap built -- {} items have a farmability ceiling (guard {}g/kill)", capped, guardGold);
     LOG_INFO("module", "AHBot NORG: value tables built -- {} items banded by rarity, {} tagged by reputation, {} flat-priced",
              banded, uint32(g_norgRep.size()), uint32(g_norgFlatBase.size()));
 }
@@ -706,6 +835,27 @@ void AuctionHouseBot::Buy(Player* AHBplayer, AHBConfig* config, WorldSession* se
             }
         }
 
+        //
+        // NORG FORK: farm cap. Last of the three ceilings, applied after the vendor and
+        // bot-ask caps so it can only ever lower the bid further. Scaled by stack size --
+        // the cap is gold-per-kill and a stack of N represents N drops.
+        //
+        {
+            auto fc = g_norgFarmCap.find(prototype->ItemId);
+            if (fc != g_norgFarmCap.end())
+            {
+                uint64 const farmCap = uint64(fc->second) * uint64(pItem->GetCount());
+                if (farmCap > 0 && uint64(maximumBid) > farmCap)
+                {
+                    if (config->TraceBuyer)
+                    {
+                        LOG_INFO("module", "AHBot [{}]: farm cap on item {}: bid {} -> {}", _id, prototype->ItemId, maximumBid, farmCap);
+                    }
+                    maximumBid = static_cast<uint32>(farmCap);
+                }
+            }
+        }
+
         if (config->TraceBuyer)
         {
             LOG_INFO("module", "-------------------------------------------------");
@@ -747,9 +897,17 @@ void AuctionHouseBot::Buy(Player* AHBplayer, AHBConfig* config, WorldSession* se
 
         switch (prototype->Class)
         {
-        case ITEM_CLASS_PROJECTILE:
-            maximumBid = 0;
-            break;
+        //
+        // (!) NORG FORK: ITEM_CLASS_PROJECTILE WAS HERE AND IS DELIBERATELY GONE.
+        // Upstream lumps ammo in with the obsolete GENERIC/MONEY/PERMANENT classes, forcing
+        // maximumBid to 0, so the bot NEVER bid on ammo and every stack a player listed was
+        // GUARANTEED to expire and eat the deposit. Measured 2026-08-21: two Mithril
+        // Gyro-Shot auctions expired unsold while three other items from the same seller
+        // sold within three minutes. Ammo is a normal tradeable class and carries no
+        // arbitrage risk -- SellPrice is trivial against BuyPrice (Frostbite Bullets draw a
+        // 9c bid against a 3000c vendor price) and vendor-stocked ammo is capped by the
+        // NpcItems vendor cap regardless. Do not re-add it.
+        //
         case ITEM_CLASS_GENERIC:
             maximumBid = 0;
             break;

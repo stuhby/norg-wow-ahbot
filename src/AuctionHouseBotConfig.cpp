@@ -2719,7 +2719,24 @@ void AHBConfig::InitializeFromSql(std::set<uint32> botsIds)
 
     NpcItems.clear();
 
-    QueryResult npcResults = WorldDatabase.Query("SELECT distinct item FROM npc_vendor");
+    //
+    // NORG FORK: ONLY UNLIMITED-STOCK VENDORS COUNT.
+    //
+    // This set gates the vendor bid cap ("never pay more than a player could pay a
+    // vendor"), and that cap only needs to exist where a vendor can supply INFINITE
+    // goods. maxcount 0 means unlimited; anything else is a shelf that holds N and
+    // restocks slowly, which cannot fund an arbitrage loop.
+    //
+    // Measured on this world: Weak Flux is stocked by ~200 vendors at maxcount 0, so
+    // without the cap it is a money printer and the cap is essential. Linen Cloth is
+    // stocked by ONE npc at maxcount 10, Silk Cloth by one at maxcount 3, Copper Ore
+    // by one at maxcount 5 -- all bounded, and all were being clamped to vendor cost
+    // anyway, which held basic cloth BELOW the materials premium it should earn.
+    // Cloth fetching a premium over vendor price is correct and is what players
+    // expect; what must not be possible is buying it from a shelf and selling it back
+    // at a profit, and a limited shelf cannot do that.
+    //
+    QueryResult npcResults = WorldDatabase.Query("SELECT DISTINCT item FROM npc_vendor WHERE maxcount = 0");
 
     if (npcResults)
     {
