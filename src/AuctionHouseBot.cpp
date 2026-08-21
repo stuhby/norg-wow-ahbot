@@ -1094,7 +1094,27 @@ void AuctionHouseBot::Buy(Player* AHBplayer, AHBConfig* config, WorldSession* se
         LOG_INFO("module", "AHBot [{}]: Considering {} auctions per interval to bid on.", _id, config->GetBidsPerInterval());
     }
 
-    for (uint32 count = 1; count <= config->GetBidsPerInterval(); ++count)
+    //
+    // (!) THE BUDGET COUNTS PURCHASES, NOT ATTEMPTS. Upstream ran this as a plain
+    // for-loop over GetBidsPerInterval(), so every `continue` in the body -- and there
+    // are five: auction not in memory, bot-owned, item missing, excluded item class,
+    // and priced above what the bot will pay -- consumed one of the interval's slots.
+    //
+    // With the default of ONE bid per interval that means a single auction the bot
+    // will not buy, sitting at the head of the queue, yields ZERO purchases that
+    // minute. And because the candidate set is rebuilt from the database every cycle,
+    // the same auction is back at the head the next minute, and the next: it blocks
+    // every other player's listing PERMANENTLY, not briefly. Seen live 2026-08-21,
+    // where one hand-priced auction stalled the whole queue.
+    //
+    // Raising GetBidsPerInterval() only raises the bar to that many blockers, and
+    // speeds up buying, which works against the randomized delay. Counting real
+    // purchases costs nothing instead: the candidate set holds PLAYER auctions only,
+    // so walking all of it is a handful of entries, not the ten thousand the bot lists.
+    //
+    uint32 purchases = 0;
+
+    while (purchases < config->GetBidsPerInterval())
     {
         if (auctionsGuidsToConsider.empty()) {
             return;
@@ -1362,6 +1382,13 @@ void AuctionHouseBot::Buy(Player* AHBplayer, AHBConfig* config, WorldSession* se
                 LOG_INFO("module", "AHBot [{}]: Bought , itemid={}, ah={}, item={}, start={}, current={}, buyout={}", _id, prototype->ItemId, AuctionHouseId(auction->GetHouseId()), auction->item_template, auction->startbid, currentPrice, auction->buyout);
             }
         }
+
+        //
+        // Only a real bid or buyout spends the interval budget. Reaching here means
+        // one of the two branches above ran; every skip took a `continue` and never
+        // gets this far, which is the whole point.
+        //
+        ++purchases;
     }
 }
 
